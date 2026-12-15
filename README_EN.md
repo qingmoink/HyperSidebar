@@ -150,3 +150,7 @@ app/src/main/java/com/qingmoink/hypersidebar/
 
 - [Miuix](https://github.com/compose-miuix-ui/miuix): Compose Multiplatform component library. The UI uses Miuix 0.9.3 and its official logo asset (Apache-2.0).
 - [libxposed](https://github.com/libxposed/api): modern Xposed / LSPosed module API.
+
+## License
+
+This project is licensed under the [Apache License 2.0](LICENSE).

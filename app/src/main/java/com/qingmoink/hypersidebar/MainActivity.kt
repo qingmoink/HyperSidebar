@@ -88,6 +88,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -408,6 +409,7 @@ private fun PerfThemeApp(
     }
 
     var backgroundSettingsOpen by remember { mutableStateOf(false) }
+    var licenseOpen by remember { mutableStateOf(false) }
     if (backgroundSettingsOpen) {
         BackgroundSettingsPage(
             controller = controller,
@@ -417,6 +419,35 @@ private fun PerfThemeApp(
             onPickLandscape = { pickLandscape.launch("image/*") }
         )
     } else {
+        AnimatedContent(
+            targetState = licenseOpen,
+            transitionSpec = {
+                if (targetState) {
+                    (
+                        slideInHorizontally(tween(240)) { it } +
+                            fadeIn(tween(180))
+                        ).togetherWith(
+                        slideOutHorizontally(tween(200)) { -it / 4 } +
+                            fadeOut(tween(140))
+                    )
+                } else {
+                    (
+                        slideInHorizontally(tween(240)) { -it / 4 } +
+                            fadeIn(tween(180))
+                        ).togetherWith(
+                        slideOutHorizontally(tween(200)) { it } +
+                            fadeOut(tween(140))
+                    )
+                }
+            },
+            label = "licensePage"
+        ) { showLicense ->
+            if (showLicense) {
+                LicensePage(
+                    cardColors = cardColors,
+                    onBack = { licenseOpen = false }
+                )
+            } else {
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         bottomBar = {
@@ -488,11 +519,14 @@ private fun PerfThemeApp(
                     AboutPage(
                         cardColors = cardColors,
                         contentPadding = padding,
-                        scrollBehavior = behavior
+                        scrollBehavior = behavior,
+                        onOpenLicenses = { licenseOpen = true }
                     )
                 }
             }
         }
+    }
+    }
     }
     }
 
@@ -2518,10 +2552,182 @@ private fun MiuixLogo(modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun LicensePage(
+    cardColors: top.yukonga.miuix.kmp.basic.CardColors,
+    onBack: () -> Unit
+) {
+    BackHandler(onBack = onBack)
+    val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
+    val scrollBehavior = MiuixScrollBehavior()
+    val copyrightYear = remember { java.time.Year.now().value }
+    val apacheLicense = remember {
+        runCatching {
+            context.assets.open("licenses/apache-2.0.txt")
+                .bufferedReader()
+                .use { it.readText() }
+        }.getOrDefault("")
+    }
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        topBar = {
+            TopAppBar(
+                title = tr("开源许可", "Open-source licenses"),
+                scrollBehavior = scrollBehavior,
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = MiuixIcons.Back,
+                            contentDescription = tr("返回", "Back"),
+                            tint = MiuixTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            )
+        },
+        contentWindowInsets = WindowInsets(0, 0, 0, 0)
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .overScrollVertical()
+                .nestedScroll(scrollBehavior.nestedScrollConnection)
+                .navigationBarsPadding(),
+            contentPadding = innerPadding,
+            overscrollEffect = null
+        ) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Text(
+                                text = "HyperSidebar",
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MiuixTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = tr(
+                                    "本项目代码采用 Apache License 2.0。",
+                                    "This project's code is licensed under the Apache License 2.0."
+                                ),
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                modifier = Modifier.padding(top = 8.dp)
+                            )
+                            Text(
+                                text = "Copyright © $copyrightYear qingmoink",
+                                fontSize = 13.sp,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        text = tr(
+                            "HyperSidebar 使用了以下第三方开源组件，版权归各自作者所有。",
+                            "HyperSidebar uses the following third-party open-source components. Copyrights belong to their respective authors."
+                        ),
+                        fontSize = 14.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp)
+                    )
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        ArrowPreference(
+                            title = "Miuix",
+                            summary = tr(
+                                "Apache-2.0 · Compose Multiplatform UI 组件库与官方图标",
+                                "Apache-2.0 · Compose Multiplatform UI library and official icon"
+                            ),
+                            endActions = {
+                                Text(
+                                    text = "GitHub",
+                                    fontSize = 13.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                )
+                            },
+                            onClick = {
+                                uriHandler.openUri("https://github.com/compose-miuix-ui/miuix")
+                            }
+                        )
+                        ArrowPreference(
+                            title = "libxposed",
+                            summary = tr(
+                                "Apache-2.0 · Xposed / LSPosed 模块 API",
+                                "Apache-2.0 · Xposed / LSPosed module API"
+                            ),
+                            endActions = {
+                                Text(
+                                    text = "GitHub",
+                                    fontSize = 13.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                )
+                            },
+                            onClick = {
+                                uriHandler.openUri("https://github.com/libxposed/api")
+                            }
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Text(
+                                text = tr("其他组件", "Other components"),
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MiuixTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = tr(
+                                    "AndroidX、Jetpack Compose、Kotlin 和 kotlinx.coroutines 同样使用 Apache License 2.0。",
+                                    "AndroidX, Jetpack Compose, Kotlin, and kotlinx.coroutines also use Apache License 2.0."
+                                ),
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                modifier = Modifier.padding(top = 8.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Text(
+                                text = "Apache License 2.0",
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MiuixTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = apacheLicense,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                modifier = Modifier.padding(top = 8.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(24.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun AboutPage(
     cardColors: top.yukonga.miuix.kmp.basic.CardColors,
     contentPadding: PaddingValues,
-    scrollBehavior: ScrollBehavior
+    scrollBehavior: ScrollBehavior,
+    onOpenLicenses: () -> Unit
 ) {
     val uriHandler = LocalUriHandler.current
     val copyrightYear = remember { java.time.Year.now().value }
@@ -2628,6 +2834,10 @@ private fun AboutPage(
             )
         }
         Spacer(Modifier.height(12.dp))
+        SmallTitle(
+            text = tr("引用", "References"),
+            insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+        )
         Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
             ArrowPreference(
                 title = tr("本项目基于Miuix构建", "Built with Miuix"),
@@ -2647,6 +2857,24 @@ private fun AboutPage(
                 onClick = {
                     uriHandler.openUri("https://github.com/compose-miuix-ui/miuix")
                 }
+            )
+            ArrowPreference(
+                title = tr("开源许可", "Open-source licenses"),
+                summary = tr(
+                    "Miuix、libxposed 等第三方组件许可证",
+                    "Licenses for Miuix, libxposed, and other third-party components"
+                ),
+                startAction = {
+                    Icon(
+                        imageVector = MiuixIcons.Info,
+                        contentDescription = null,
+                        tint = MiuixTheme.colorScheme.onSurface,
+                        modifier = Modifier
+                            .padding(end = 6.dp)
+                            .size(24.dp)
+                    )
+                },
+                onClick = onOpenLicenses
             )
         }
         Spacer(Modifier.height(12.dp))
@@ -2721,6 +2949,10 @@ private fun AboutPage(
             )
         }
         Spacer(Modifier.height(12.dp))
+        SmallTitle(
+            text = tr("其他", "Other"),
+            insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+        )
         Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
             Column(
                 modifier = Modifier.padding(16.dp),
