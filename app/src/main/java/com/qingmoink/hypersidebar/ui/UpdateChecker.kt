@@ -2,10 +2,11 @@ package com.qingmoink.hypersidebar.ui
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 
 internal sealed class UpdateCheckResult {
     data class Available(val version: String, val releaseUrl: String) : UpdateCheckResult()
@@ -13,32 +14,38 @@ internal sealed class UpdateCheckResult {
     object NoRelease : UpdateCheckResult()
 }
 
-private const val RELEASES_API =
-    "https://api.github.com/repos/qingmoink/HyperSidebar/releases/latest"
+private const val LATEST_RELEASE_URL =
+    "https://github.com/qingmoink/HyperSidebar/releases/latest"
 
 internal suspend fun checkForUpdate(currentVersion: String): UpdateCheckResult =
     withContext(Dispatchers.IO) {
-        val connection = (URL(RELEASES_API).openConnection() as HttpURLConnection).apply {
+        val connection = (URL(LATEST_RELEASE_URL).openConnection() as HttpURLConnection).apply {
             connectTimeout = 10_000
             readTimeout = 10_000
             requestMethod = "GET"
-            setRequestProperty("Accept", "application/vnd.github+json")
-            setRequestProperty("User-Agent", "HyperSidebar/$currentVersion")
+            instanceFollowRedirects = true
+            useCaches = false
+            setRequestProperty("Accept", "text/html,application/xhtml+xml")
+            setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 12) HyperSidebar/$currentVersion"
+            )
         }
         try {
             when (val code = connection.responseCode) {
                 404 -> UpdateCheckResult.NoRelease
                 in 200..299 -> {
-                    val json = JSONObject(
-                        connection.inputStream.bufferedReader().use { it.readText() }
-                    )
-                    val latest = json.optString("tag_name").trim().removePrefix("v")
-                    val releaseUrl = json.optString("html_url").trim()
-                    if (
-                        latest.isBlank() ||
-                        releaseUrl.isBlank() ||
-                        versionParts(latest).isEmpty()
-                    ) {
+                    connection.inputStream.bufferedReader().use { it.readText() }
+                    val releaseUrl = connection.url.toString()
+                    val encodedTag = releaseUrl.substringAfter("/releases/tag/", "")
+                        .substringBefore('?')
+                        .substringBefore('#')
+                    if (encodedTag.isBlank()) return@withContext UpdateCheckResult.NoRelease
+                    val latest = URLDecoder.decode(
+                        encodedTag,
+                        StandardCharsets.UTF_8.name()
+                    ).trim().removePrefix("v")
+                    if (latest.isBlank() || versionParts(latest).isEmpty()) {
                         throw IOException("Invalid release response")
                     }
                     if (compareVersions(latest, currentVersion) > 0) {
