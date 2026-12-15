@@ -1,0 +1,91 @@
+package com.qingmoink.hypersidebar
+
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Context
+import android.database.Cursor
+import android.net.Uri
+import android.os.Binder
+import android.os.ParcelFileDescriptor
+import java.io.File
+import java.io.FileNotFoundException
+
+/**
+ * Receives real sidebar captures from the module running inside securitycenter.
+ * Only the securitycenter process (or this app itself) may write.
+ */
+class PreviewProvider : ContentProvider() {
+    override fun onCreate(): Boolean = true
+
+    override fun query(
+        uri: Uri,
+        projection: Array<out String>?,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+        sortOrder: String?
+    ): Cursor? = null
+
+    override fun getType(uri: Uri): String = "image/png"
+
+    override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+
+    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+
+    override fun update(
+        uri: Uri,
+        values: ContentValues?,
+        selection: String?,
+        selectionArgs: Array<out String>?
+    ): Int = 0
+
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        if (!isTrustedCaller()) {
+            throw SecurityException("untrusted caller")
+        }
+        val rawKind = uri.lastPathSegment ?: throw FileNotFoundException("missing preview kind")
+        val kind = rawKind.removeSuffix("_default")
+        if (kind != "portrait" && kind != "landscape") {
+            throw FileNotFoundException("unsupported sidebar preview")
+        }
+        val ctx = context ?: throw FileNotFoundException("no context")
+        val width = uri.getQueryParameter("w")?.toIntOrNull() ?: 0
+        val height = uri.getQueryParameter("h")?.toIntOrNull() ?: 0
+        val density = uri.getQueryParameter("density")?.toFloatOrNull() ?: 0f
+        if (width <= 0 || height <= 0 || density <= 0f) {
+            throw FileNotFoundException("invalid sidebar preview size")
+        }
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putInt("width_$kind", width)
+            .putInt("height_$kind", height)
+            .putFloat("density_$kind", density)
+            .apply()
+
+        val file = previewFile(ctx, rawKind)
+        file.parentFile?.mkdirs()
+        return ParcelFileDescriptor.open(
+            file,
+            ParcelFileDescriptor.MODE_CREATE or
+                ParcelFileDescriptor.MODE_WRITE_ONLY or
+                ParcelFileDescriptor.MODE_TRUNCATE
+        )
+    }
+
+    private fun isTrustedCaller(): Boolean {
+        val ctx = context ?: return false
+        val caller = Binder.getCallingUid()
+        if (caller == ctx.applicationInfo.uid) return true
+        val securityUid = runCatching {
+            ctx.packageManager.getPackageUid("com.miui.securitycenter", 0)
+        }.getOrNull()
+        return securityUid != null && caller == securityUid
+    }
+
+    companion object {
+        const val AUTHORITY = "com.qingmoink.hypersidebar.previews"
+        const val PREFS = "captured_sidebar_meta"
+        const val CAPTURE_DIR = "captured"
+
+        fun previewFile(context: Context, kind: String): File =
+            File(File(context.filesDir, CAPTURE_DIR), "sidebar_$kind.png")
+    }
+}

@@ -1,0 +1,6 @@
+-adaptresourcefilecontents META-INF/xposed/java_init.list
+-keep class com.qingmoink.hypersidebar.ThemeEntry { *; }
+-dontwarn io.github.libxposed.**
+-keep class io.github.libxposed.** { *; }
+-dontwarn android.**
+-dontwarn com.miui.**

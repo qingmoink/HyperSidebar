@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HyperSidebar</string>
+    <string name="app_subtitle">HyperOS 游戏侧边栏扩展</string>
+    <string name="app_description">为HyperOS游戏侧边栏添加一些自定义功能</string>
+</resources>
