@@ -13,25 +13,32 @@ An LSPosed module that adds customization features to the **HyperOS game sidebar
 
 ## Features
 
-- **Frame-rate card with a 1-minute graph**: replaces the stock circular FPS orb with a card containing the FPS value and a 1-minute graph.
-- **GPU usage and fan RPM**: adds GPU and fan metric rows below the stock CPU / memory cells.
-- **Mode colors**: Balanced and Performance modes use their own colors for the GPU / fan bars and the FPS graph.
+- **Customizable 1-minute curve card**:
+  - replaces the stock circular FPS orb with a live readout and 1-minute curve card;
+  - switch freely between `Frame rate (FPS)`, `SoC temperature (°C)`, `Battery temperature (°C)`, `Charge / discharge power (W)`, `Fan speed (RPM)`, and `Network latency (ms)` (shown as `Ping` in the sidebar);
+  - records continuously while a game stays in the foreground, pauses when switching apps without killing the game, and resets automatically on game switch or restart.
+- **Customizable performance metrics & detailed per-core mode**:
+  - freely toggle `CPU usage`, `Memory usage`, `GPU usage`, `Fan speed`, `SoC temperature`, `Battery temperature`, and `Charging power` (disabled metrics are not polled);
+  - dedicated "Detailed CPU core usage" mode supporting 10-core and up to 16-core SoCs;
+  - distinct Balanced and Performance mode highlight colors.
+- **Bypass charging quick toggle card**:
+  - full-width card below Network Acceleration / Memory Optimization with responsive portrait & landscape layout, vector plug icon, and capsule switch (`Off / On`);
+  - controls hardware bypass charging directly without interfering with stock automatic in-game activation, with bidirectional sync to HyperOS's floating "Smart charging active" notification.
 - **Custom background**:
-  - set separate portrait / landscape sidebar background images;
-  - adjust background opacity;
+  - separate portrait / landscape sidebar background images and adjustable opacity;
   - automatically captures the real sidebar aspect ratio and previews the actual UI screenshot;
-  - restore the default background with one tap.
-- **Miuix UI**:
+  - one-tap reset to defaults with confirmation dialogs.
+- **Miuix UI & Appearance customization**:
   - home status card and device information;
-  - settings use Miuix cards, switches, sliders, and dropdown selection windows;
-  - theme modes: follow system / light / dark;
-  - app language: follow system / Simplified Chinese / English.
+  - "Customization" sub-menu organizing curve chart, display metrics, custom background, and reset controls with instant live config sync;
+  - "Appearance" section featuring theme modes (Follow system / Light / Dark), bottom navigation bar style (Standard / Floating), bottom bar label display (Icon and text / Icon only / Text only), real-time top & bottom bar blur (Android 13+, `Light frosted` and iPhone-style liquid `Soft glass`), and a Predictive back animation toggle;
+  - app language: Follow system / Simplified Chinese / English.
 - **Restart scope**: restarts the Security Center process via the refresh icon in the top bar; requires root.
-- **GitHub profile link**: opens the author's GitHub profile from the About page.
+- **GitHub link & update check**: built-in release update check and direct links on the About page.
 
 ## Requirements
 
-- Android 12+ (API 31+)
+- Android 12+ (API 31+; real-time top/bottom bar blur requires Android 13+)
 - LSPosed with libxposed API 102
 - Scope: `com.miui.securitycenter`
 - A modern HyperOS Game Toolbox that supports `GameToolboxMainView.setRootView(...)`
@@ -55,14 +62,13 @@ After opening the app:
 
 - **Home status card**: shows Xposed connection, scope, and Security Center process status; tap to refresh.
 - **Settings → Master switch**: when turned off, keeps the stock UI; changes take effect after reopening the sidebar.
-- **Settings → Theme**: only changes the app's own UI, not the colors inside the game sidebar.
+- **Settings → Customization**:
+  - pick the 1-minute curve metric;
+  - open "Display metrics" to toggle individual telemetry items or enable "Detailed CPU core usage";
+  - enable "Enable custom background", open "Custom background settings", open the Game Toolbox once for real captures, then crop portrait / landscape images and adjust opacity;
+  - use "Reset → Reset to default settings" to restore all customization defaults.
+- **Settings → Appearance**: configure theme mode, bottom navigation bar style & label display, real-time blur & material style (Light frosted / Soft glass), and predictive back animation (applies only to the companion app UI).
 - **Settings → Language**: switch between "Follow system / Simplified Chinese / English".
-- **Settings → Background**:
-  1. Enable "Enable custom background".
-  2. Open "Custom background settings".
-  3. Open the Game Toolbox once to generate the real sidebar preview.
-  4. Choose a portrait / landscape background image and crop it.
-  5. Adjust opacity; use "Reset to default" to restore it.
 
 > Capturing the real Game Toolbox UI requires the Security Center process to have run once. Portrait and landscape previews require opening the Game Toolbox in the corresponding orientation once.
 
@@ -70,8 +76,8 @@ After opening the app:
 
 - Designed for the modern HyperOS Game Toolbox with `GameToolboxMainView.setRootView`; layouts or resource IDs may change between Security Center versions.
 - GPU usage depends on the device kernel and sysfs / stock callbacks; some devices may only report 0% or "No data".
-- Fan RPM depends on `miui.util.IMiCharge` APIs; unavailable APIs show "No data".
-- The FPS graph depends on the stock `tv_fps` continuing to update; if the host stops refreshing, the graph stays at the last valid value.
+- Fan RPM reads `miui.util.IMiCharge` first with lazy multi-path sysfs fallbacks; devices without a fan or with the fan off show "No data".
+- Charging power and bypass charging depend on device battery and `IMiCharge` support; charging power shows "No data" when unplugged.
 - Custom background capture requires opening the Game Toolbox first; if an orientation has not been captured, the app's default ratio is used.
 - In "Follow system" language mode, Chinese systems display Chinese and all other system languages display English.
 - Restarting the scope requires root; denial or command timeout shows a message and does not modify other settings.
@@ -88,7 +94,7 @@ Xposed is connected, but the Security Center process has not loaded the module y
 
 **No GPU / fan data**
 
-First check whether the stock performance panel can display data. GPU data requires kernel nodes or stock callbacks; fan data requires the `IMiCharge` API.
+First check whether the stock performance panel can display data. GPU data requires kernel nodes or stock callbacks; fan data requires a hardware fan and `IMiCharge` / sysfs availability.
 
 **Custom background preview is blank**
 
@@ -98,18 +104,17 @@ Open the Game Toolbox once and wait for the real sidebar capture to be generated
 
 Restarting the scope uses `su -c`; make sure root access is granted. Other module features do not require root.
 
-**Theme switching does not change the game sidebar**
+**Appearance changes do not affect the game sidebar**
 
-The app's theme mode only changes the HyperSidebar UI; it does not change the theme colors of the game sidebar.
+The app's Appearance settings only customize the HyperSidebar companion app UI and do not change the game sidebar theme.
 
 ## How It Works
 
-- Hook: `GameToolboxMainView.setRootView(...)` in the `com.miui.securitycenter` Game Toolbox.
-- Reuses the stock `tv_fps`, CPU / memory cells, and performance panel container so the host update chain is not interrupted.
-- Replaces the FPS content inside the stock `fl_pag_layer` and adds GPU / fan rows below the CPU / memory cells.
-- Samples FPS once per second and keeps roughly the last minute of data for the graph.
-- Custom backgrounds and data are shared with the Security Center process through libxposed remote preferences / remote files.
-- The app receives real sidebar captures from Security Center through an exported ContentProvider for preview and cropping.
+- Hooks `GameToolboxMainView.setRootView(...)` and power-service notification actions in `com.miui.securitycenter`.
+- Reuses stock `tv_fps`, performance panel containers, and tool-card layout grids without breaking host update chains.
+- Replaces the stock FPS orb inside `fl_pag_layer` with the customizable curve card and injects selected metric rows and the bypass-charging card.
+- Continuously maintains 1-minute foreground chart history and lazily polls only enabled telemetry sources.
+- Syncs custom backgrounds and live settings with Security Center via libxposed remote preferences / files and `PreviewProvider`.
 
 ## Build
 
@@ -120,10 +125,8 @@ Environment:
 - Android SDK 37
 - The project can be imported directly into Android Studio
 
-This repository does not include a Gradle Wrapper. Use an installed Gradle or Android Studio to build:
-
 ```bash
-gradle :app:assembleRelease
+./gradlew :app:assembleRelease
 ```
 
 Output:
@@ -134,23 +137,26 @@ Output:
 
 ```text
 app/src/main/java/com/qingmoink/hypersidebar/
-├── ThemeEntry.kt            libxposed entry, host hooks
-├── PanelTheme.kt            performance panel layout, FPS / metric row injection
-├── FpsViews.kt              FPS card and 1-minute graph
-├── MetricViews.kt           GPU / fan metrics and bars
-├── Telemetry.kt             GPU / fan data reading
-├── SidebarBackground.kt     background files and remote preferences
-├── PreviewProvider.kt       receives real sidebar captures
-├── ThemePrefs.kt            remote preference keys
-├── MainActivity.kt          app main UI
-└── ui/                      AppController, theme, language, and crop screens
+├── ThemeEntry.kt            libxposed entry, host and service hooks
+├── PanelTheme.kt            performance panel layout, curve / metric / card injection
+├── ChartRecorder.kt         foreground 1-minute multi-metric chart recorder
+├── FpsRecorder.kt           FPS sampling helper
+├── FpsViews.kt              1-minute curve card renderer
+├── MetricViews.kt           performance metrics and per-core CPU views
+├── BypassPowerCard.kt       bypass charging card, hardware control, notification sync
+├── Telemetry.kt             CPU / RAM / GPU / fan / temp / power / ping readers
+├── SidebarBackground.kt     background files and live config sync
+├── PreviewProvider.kt       real sidebar captures and live config provider
+├── ThemePrefs.kt            remote preference keys and enums
+├── MainActivity.kt          Miuix companion app UI and sub-pages
+└── ui/                      AppController, appearance/blur materials, page transitions, cropper
 ```
 
 ## Third-party Components
 
-- [Miuix](https://github.com/compose-miuix-ui/miuix): Compose Multiplatform component library. The UI uses Miuix 0.9.3 and its official logo asset (Apache-2.0).
+- [Miuix](https://github.com/compose-miuix-ui/miuix): Compose Multiplatform component library. The UI uses Miuix 0.9.3 (including `miuix-blur`) and its official logo asset (Apache-2.0).
 - [libxposed](https://github.com/libxposed/api): modern Xposed / LSPosed module API.
 
 ## License
 
-This project is licensed under the [Apache License 2.0](LICENSE).
+This project's code is licensed under the [Apache License 2.0](LICENSE).

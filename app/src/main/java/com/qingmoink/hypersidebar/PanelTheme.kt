@@ -21,6 +21,7 @@ import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import java.util.ArrayDeque
+import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
@@ -40,7 +41,13 @@ import kotlin.math.abs
  * and the old usage-row top margin is reduced just enough to pay for the new
  * GPU/fan row. This avoids overlapping the CPU/memory row.
  */
-internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChangeListener {
+internal class PanelTheme(
+    private val root: ViewGroup,
+    initialMetrics: Set<SidebarMetric> = SidebarMetric.DEFAULT_ENABLED,
+    initialDetailedCoreUsage: Boolean = false,
+    initialChartMetric: ChartMetric = ChartMetric.DEFAULT,
+    private val onAttachSync: (() -> Unit)? = null
+) : View.OnAttachStateChangeListener {
     private data class FpsPoint(val fps: Float, val at: Long)
 
     private val main = Handler(Looper.getMainLooper())
@@ -54,14 +61,30 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
     private var attempts = 0
     private var poll: ScheduledFuture<*>? = null
 
-    private var gpuRoot: LinearLayout? = null
-    private var gpuValue: TextView? = null
-    private var gpuUnit: TextView? = null
-    private var gpuBar: SegmentedBar? = null
-    private var fanRoot: LinearLayout? = null
-    private var fanValue: TextView? = null
-    private var fanUnit: TextView? = null
-    private var fanBar: SegmentedBar? = null
+    @Volatile
+    private var visibleMetrics: Set<SidebarMetric> = initialMetrics
+
+    @Volatile
+    private var detailedCoreUsage: Boolean = initialDetailedCoreUsage
+
+    @Volatile
+    private var chartMetric: ChartMetric = initialChartMetric
+
+    private var metricsWrapper: LinearLayout? = null
+    private var savedMetricTypography: MetricTypography? = null
+    private var cpuOrigParams: ViewGroup.LayoutParams? = null
+    private var memoryOrigParams: ViewGroup.LayoutParams? = null
+    private var customCellLeftMargin: Int = 0
+    private var customCellRightMargin: Int = 0
+    private var cpuCellRef: ViewGroup? = null
+    private var memoryCellRef: ViewGroup? = null
+
+    private var gpuMetric: MetricViews? = null
+    private var fanMetric: MetricViews? = null
+    private var socTempMetric: MetricViews? = null
+    private var batteryTempMetric: MetricViews? = null
+    private var chargePowerMetric: MetricViews? = null
+    private val coreMetrics = ArrayList<MetricViews>()
     private var nativeGpuWatcher: TextWatcher? = null
 
     private var fpsCard: FpsCardView? = null
@@ -70,8 +93,9 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
     private val fpsHistory = ArrayDeque<FpsPoint>()
     private var historyRestored = false
     private var historyGeneration = FpsRecorder.historyGeneration
-    private var cpuCellRef: ViewGroup? = null
     private var nativeBarLogged = false
+    private var cachedNativeBarWidth: Int = 0
+    private var cachedNativeBarHeight: Int = 0
 
     @Volatile
     private var nativeGpuPercent: Double? = null
@@ -81,6 +105,11 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
 
     private var reportedNativeCallback = false
     private var lastGpuSource: String? = null
+    private var lastFanSource: String? = null
+    private var fanShowingNoData = false
+    private var socTempShowingNoData = false
+    private var batteryTempShowingNoData = false
+    private var chargePowerShowingNoData = false
     private var rowAdjustListener: ViewTreeObserver.OnPreDrawListener? = null
     private var rowAdjustIterations = 0
     private var balancedModeText: TextView? = null
@@ -90,6 +119,8 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
     private var performanceModeButton: RadioButton? = null
     private var modeInitialized = false
     private var modeIsPerformance = true
+    private var bypassCard: BypassPowerCardView? = null
+    private val origSmallItemTopMargins = WeakHashMap<View, Int>()
 
     private val retry = Runnable { tryInstall() }
     private val modePoll = object : Runnable {
@@ -104,7 +135,20 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
         alive = true
         attempts = 0
         FpsRecorder.setPanelVisible(root.context, true)
+        ChartRecorder.setActiveMode(root.context, chartMetric)
+        ChartRecorder.setPanelVisible(root.context, true)
+        onAttachSync?.invoke()
         if (installed) {
+            fpsHistory.clear()
+            historyRestored = false
+            restoreFpsHistory()
+            if (chartMetric == ChartMetric.FPS && fpsHistory.isEmpty()) {
+                fpsCard?.chart?.setSamples(emptyList())
+            }
+            if (chartMetric != ChartMetric.FPS) {
+                restoreCustomChartHistory(chartMetric)
+            }
+            refreshBypassStateAsync(animate = false)
             startPolling()
             startModePolling()
         } else {
@@ -115,6 +159,7 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
     override fun onViewDetachedFromWindow(v: View) {
         persistFpsHistory()
         FpsRecorder.setPanelVisible(root.context, false)
+        ChartRecorder.setPanelVisible(root.context, false)
         alive = false
         stopPolling()
         main.removeCallbacks(modePoll)
@@ -181,6 +226,7 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
         } ?: childrenWithText.firstOrNull {
             it !== cpuCell && it !== nativeGpuCell
         } ?: return false
+        memoryCellRef = memoryCell
 
         val cpuTexts = textViews(cpuCell)
         val cpuValue = cpuValueById ?: cpuTexts.maxByOrNull { it.textSize }
@@ -200,89 +246,83 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
             valueColor = valueColor,
             valueTypeface = cpuValue?.typeface
         )
-        // Keep the GPU / fan typography identical to the stock CPU / memory
-        // cells. Earlier builds reduced the new values to 70% so they fit;
-        // that made GPU percentages and fan RPM look noticeably smaller.
+        // Keep all custom metric typography identical to the stock CPU / memory
+        // cells so every item in the 2-column grid looks consistent.
         val metricTypography = typography
-
-        val firstRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            isBaselineAligned = false
-        }
-        val secondRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            isBaselineAligned = false
-        }
+        savedMetricTypography = metricTypography
 
         val originalParams = originalChildren.associateWith { it.layoutParams }
         val cpuOldMargins = originalParams[cpuCell] as? ViewGroup.MarginLayoutParams
-        fun customCellParams(): LinearLayout.LayoutParams =
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                leftMargin = cpuOldMargins?.leftMargin ?: 0
-                rightMargin = cpuOldMargins?.rightMargin ?: 0
-            }
+        cpuOrigParams = originalParams[cpuCell]
+        memoryOrigParams = originalParams[memoryCell]
+        customCellLeftMargin = cpuOldMargins?.leftMargin ?: 0
+        customCellRightMargin = cpuOldMargins?.rightMargin ?: 0
+
         row.removeAllViews()
         originalChildren.forEach { cell ->
             (cell.parent as? ViewGroup)?.removeView(cell)
         }
 
-        addCell(firstRow, cpuCell, originalParams[cpuCell])
-        addCell(firstRow, memoryCell, originalParams[memoryCell])
-
-        // Always create our own GPU cell. The stock GPU cell can stay at 0% or
-        // be hidden; its detached tv_gpu_value is still watched as an input.
-        val gpuMetric = MetricFactory.create(
+        // Create all custom metric views once; rebuildMetricGrid() attaches only
+        // the user-selected items in clean 2-column rows.
+        gpuMetric = MetricFactory.create(
             context = context,
             labelText = "GPU",
             typography = metricTypography,
             initialValue = "无数据",
             unitText = "%"
         )
-        gpuRoot = gpuMetric.root
-        gpuValue = gpuMetric.value
-        gpuUnit = gpuMetric.unit
-        gpuBar = gpuMetric.bar
         renderGpu(null)
-        addCustomCell(secondRow, gpuMetric.root, customCellParams())
         if (gpuValueById != null) {
             watchNativeGpu(gpuValueById)
         }
 
-        val fanMetric = MetricFactory.create(
+        fanMetric = MetricFactory.create(
             context = context,
             labelText = "风扇",
             typography = metricTypography,
             initialValue = "无数据",
             unitText = "RPM"
         )
-        fanRoot = fanMetric.root
-        fanValue = fanMetric.value
-        fanUnit = fanMetric.unit
-        fanBar = fanMetric.bar
+        fanShowingNoData = false
         renderFan(null)
-        addCustomCell(secondRow, fanMetric.root, customCellParams())
+
+        socTempMetric = MetricFactory.create(
+            context = context,
+            labelText = "SoC",
+            typography = metricTypography,
+            initialValue = "无数据",
+            unitText = "°C"
+        )
+        socTempShowingNoData = false
+        renderSocTemp(null)
+
+        batteryTempMetric = MetricFactory.create(
+            context = context,
+            labelText = "电池",
+            typography = metricTypography,
+            initialValue = "无数据",
+            unitText = "°C"
+        )
+        batteryTempShowingNoData = false
+        renderBatteryTemp(null)
+
+        chargePowerMetric = MetricFactory.create(
+            context = context,
+            labelText = "充电",
+            typography = metricTypography,
+            initialValue = "无数据",
+            unitText = "W"
+        )
+        chargePowerShowingNoData = false
+        renderChargePower(null)
 
         val wrapper = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
-        wrapper.addView(
-            firstRow,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        )
-        wrapper.addView(
-            secondRow,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = context.dp(2)
-            }
-        )
+        metricsWrapper = wrapper
+        rebuildMetricGrid()
+
         val wrapperParams: ViewGroup.LayoutParams = if (row is LinearLayout) {
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -300,8 +340,13 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
         // into our card so the host keeps updating the displayed number.
         val card = FpsCardView(context, typography, nativeFps)
         fpsCard = card
+        card.setMode(chartMetric)
+        ChartRecorder.setActiveMode(context, chartMetric)
         watchFps(nativeFps)
         restoreFpsHistory()
+        if (chartMetric != ChartMetric.FPS) {
+            restoreCustomChartHistory(chartMetric)
+        }
 
         val topBarLocation = IntArray(2)
         topBar.getLocationInWindow(topBarLocation)
@@ -386,7 +431,8 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
                     cardChanged = true
                 }
                 val barsReady = applyNativeBarGeometry()
-                if (cardChanged || row.height <= 0 || card.height <= 0) return true
+                val hasMetrics = detailedCoreUsage || visibleMetrics.isNotEmpty()
+                if (cardChanged || (hasMetrics && row.height <= 0) || card.height <= 0) return true
 
                 val cardLocation = IntArray(2)
                 card.getLocationInWindow(cardLocation)
@@ -406,12 +452,14 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
                 }
                 if (!barsReady) return true
 
+                val sampleBar = allCustomBars().firstOrNull { it.width > 0 } ?: gpuMetric?.bar
                 Log.i(
                     ThemeEntry.TAG,
                     "FPS row gap settled: diff=$diff margin=${rowLp.topMargin} " +
                         "iterations=$rowAdjustIterations cardTop=${cardLocation[1]} " +
                         "cardHeight=${card.height} rowTop=${rowLocation[1]} " +
-                        "bar=${gpuBar?.width}x${gpuBar?.height}"
+                        "bar=${sampleBar?.width}x${sampleBar?.height} " +
+                        "metrics=${SidebarMetric.encode(visibleMetrics)}"
                 )
                 rowAdjustListener?.let { listener ->
                     if (root.viewTreeObserver.isAlive) {
@@ -426,42 +474,217 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
         root.viewTreeObserver.addOnPreDrawListener(listener)
     }
 
+    fun updateMetricConfig(
+        metrics: Set<SidebarMetric>,
+        detailedCores: Boolean,
+        chart: ChartMetric = chartMetric
+    ) {
+        val metricsChanged = visibleMetrics != metrics || detailedCoreUsage != detailedCores
+        val chartChanged = chartMetric != chart
+        if (!metricsChanged && !chartChanged) return
+        visibleMetrics = metrics
+        detailedCoreUsage = detailedCores
+        chartMetric = chart
+        if (!installed) return
+        if (metricsChanged) {
+            rebuildMetricGrid()
+            applyNativeBarGeometry()
+            if (modeInitialized) {
+                allCustomBars().forEach { it.setPerformanceMode(modeIsPerformance) }
+            }
+            updateModePalette()
+        }
+        if (chartChanged) {
+            ChartRecorder.setActiveMode(context, chart)
+            fpsCard?.setMode(chart)
+            if (chart == ChartMetric.FPS) {
+                fpsCard?.chart?.setSamples(fpsHistory.map { it.fps })
+            } else {
+                restoreCustomChartHistory(chart)
+            }
+        }
+    }
+
+    private fun ensureCoreMetricsCreated(targetCount: Int = Telemetry.cpuCoreCount()): Boolean {
+        if (coreMetrics.size >= targetCount) return false
+        val typo = savedMetricTypography ?: return false
+        for (i in coreMetrics.size until targetCount) {
+            val metric = MetricFactory.create(
+                context = context,
+                labelText = "CPU$i",
+                typography = typo,
+                initialValue = "0",
+                unitText = "%"
+            )
+            renderCoreCell(metric, i, 0.0)
+            coreMetrics.add(metric)
+        }
+        return true
+    }
+
+    private fun customCellParams(): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            leftMargin = customCellLeftMargin
+            rightMargin = customCellRightMargin
+        }
+
+    private fun allCustomMetrics(): List<MetricViews> {
+        val list = ArrayList<MetricViews>(5 + coreMetrics.size)
+        gpuMetric?.let { list.add(it) }
+        fanMetric?.let { list.add(it) }
+        socTempMetric?.let { list.add(it) }
+        batteryTempMetric?.let { list.add(it) }
+        chargePowerMetric?.let { list.add(it) }
+        list.addAll(coreMetrics)
+        return list
+    }
+
+    private fun allCustomBars(): List<SegmentedBar> =
+        allCustomMetrics().map { it.bar }
+
+    private fun rebuildMetricGrid() {
+        val wrapper = metricsWrapper ?: return
+        wrapper.removeAllViews()
+        listOfNotNull<View>(
+            cpuCellRef,
+            memoryCellRef,
+            gpuMetric?.root,
+            fanMetric?.root,
+            socTempMetric?.root,
+            batteryTempMetric?.root,
+            chargePowerMetric?.root
+        ).forEach { cell ->
+            (cell.parent as? ViewGroup)?.removeView(cell)
+        }
+        coreMetrics.forEach { metric ->
+            (metric.root.parent as? ViewGroup)?.removeView(metric.root)
+        }
+
+        if (detailedCoreUsage) {
+            ensureCoreMetricsCreated()
+            if (coreMetrics.isEmpty()) {
+                wrapper.visibility = View.GONE
+                return
+            }
+            wrapper.visibility = View.VISIBLE
+            coreMetrics.chunked(2).forEachIndexed { rowIndex, pair ->
+                val rowLayout = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    isBaselineAligned = false
+                }
+                for (metric in pair) {
+                    addCustomCell(rowLayout, metric.root, customCellParams())
+                }
+                if (pair.size == 1) {
+                    rowLayout.addView(View(context), customCellParams())
+                }
+                wrapper.addView(
+                    rowLayout,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        if (rowIndex > 0) topMargin = context.dp(2)
+                    }
+                )
+            }
+            return
+        }
+
+        val active = SidebarMetric.entries.filter { it in visibleMetrics }
+        if (active.isEmpty()) {
+            wrapper.visibility = View.GONE
+            return
+        }
+        wrapper.visibility = View.VISIBLE
+
+        active.chunked(2).forEachIndexed { rowIndex, pair ->
+            val rowLayout = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isBaselineAligned = false
+            }
+            for (metric in pair) {
+                when (metric) {
+                    SidebarMetric.CPU -> cpuCellRef?.let { addCell(rowLayout, it, cpuOrigParams) }
+                    SidebarMetric.MEMORY -> memoryCellRef?.let { addCell(rowLayout, it, memoryOrigParams) }
+                    SidebarMetric.GPU -> gpuMetric?.let { addCustomCell(rowLayout, it.root, customCellParams()) }
+                    SidebarMetric.FAN -> fanMetric?.let { addCustomCell(rowLayout, it.root, customCellParams()) }
+                    SidebarMetric.SOC_TEMP -> socTempMetric?.let { addCustomCell(rowLayout, it.root, customCellParams()) }
+                    SidebarMetric.BATTERY_TEMP -> batteryTempMetric?.let { addCustomCell(rowLayout, it.root, customCellParams()) }
+                    SidebarMetric.CHARGE_POWER -> chargePowerMetric?.let { addCustomCell(rowLayout, it.root, customCellParams()) }
+                }
+            }
+            if (pair.size == 1) {
+                rowLayout.addView(View(context), customCellParams())
+            }
+            wrapper.addView(
+                rowLayout,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (rowIndex > 0) topMargin = context.dp(2)
+                }
+            )
+        }
+    }
+
     /**
-     * Use the actual stock CPU bar geometry (width, height and resulting tick
-     * pitch) for the GPU and fan bars. The CPU/memory bars are narrower than a
-     * full half-column cell and have fine ~50-tick tracks; cloning these
-     * measurements makes the new bars visually identical.
+     * Use the actual stock CPU/memory bar geometry (width, height and resulting
+     * tick pitch) for all custom metric bars so every row is visually identical.
      */
     private fun applyNativeBarGeometry(): Boolean {
-        val cell = cpuCellRef ?: return false
-        val gpu = gpuBar ?: return false
-        val fan = fanBar ?: return false
-        if (cell.width <= 0 || cell.height <= 0) return false
+        val bars = allCustomBars()
+        if (bars.isEmpty()) return true
+        val hasCustomVisible = detailedCoreUsage || visibleMetrics.any {
+            it != SidebarMetric.CPU && it != SidebarMetric.MEMORY
+        }
+        if (!hasCustomVisible) return true
 
-        val nativeBar = findNativeBar(cell)
-        val width = nativeBar?.width?.takeIf { it > 0 }
-            ?: (cell.width * 0.67f).toInt()
-        val height = nativeBar?.height?.takeIf { it > 0 }
-            ?: context.dp(6)
+        val stockCell = cpuCellRef?.takeIf { it.width > 0 && it.height > 0 }
+            ?: memoryCellRef?.takeIf { it.width > 0 && it.height > 0 }
+        val fallbackCell = allCustomMetrics()
+            .map { it.root }
+            .firstOrNull { it.width > 0 && it.height > 0 }
+
+        var width = cachedNativeBarWidth
+        var height = cachedNativeBarHeight
+        var foundNative = false
+        if (stockCell != null) {
+            val nativeBar = findNativeBar(stockCell)
+            foundNative = nativeBar != null
+            width = nativeBar?.width?.takeIf { it > 0 }
+                ?: (stockCell.width * 0.67f).toInt()
+            height = nativeBar?.height?.takeIf { it > 0 }
+                ?: context.dp(6)
+            if (width > 0 && height > 0) {
+                cachedNativeBarWidth = width
+                cachedNativeBarHeight = height
+            }
+        } else if ((width <= 0 || height <= 0) && fallbackCell != null) {
+            width = (fallbackCell.width * 0.67f).toInt()
+            height = context.dp(6)
+        }
         if (width <= 0 || height <= 0) return false
 
-        var changed = false
-        for (bar in listOf(gpu, fan)) {
+        for (bar in bars) {
             val lp = bar.layoutParams
             if (lp.width != width || lp.height != height) {
                 lp.width = width
                 lp.height = height
                 bar.layoutParams = lp
                 bar.requestLayout()
-                changed = true
             }
         }
         if (!nativeBarLogged) {
             nativeBarLogged = true
+            val refCell = stockCell ?: fallbackCell
             Log.i(
                 ThemeEntry.TAG,
-                "native bar geometry: width=$width height=$height found=${nativeBar != null} " +
-                    "cell=${cell.width}x${cell.height}"
+                "native bar geometry: width=$width height=$height found=$foundNative " +
+                    "cell=${refCell?.width}x${refCell?.height}"
             )
         }
         return true
@@ -562,6 +785,184 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
                 "gridHeight=$gridBefore->${grid.layoutParams?.height} " +
                 "laneHeight=$laneBefore->${lane.layoutParams?.height}"
         )
+
+        installBypassPowerCard(grid as? ViewGroup, lane)
+    }
+
+    private fun installBypassPowerCard(grid: ViewGroup?, lane: LinearLayout) {
+        if (grid == null || bypassCard != null) return
+        if (!BypassChargeController.isSupported(context)) return
+
+        val gridIndex = lane.indexOfChild(grid)
+        if (gridIndex < 0) return
+        val gridLpInLane = grid.layoutParams
+
+        val wrapper = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        lane.removeViewAt(gridIndex)
+        wrapper.addView(
+            grid,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        val card = BypassPowerCardView(context) { targetEnabled ->
+            executor.execute { BypassChargeController.setEnabled(context, targetEnabled) }
+        }.apply {
+            visibility = View.INVISIBLE
+            setPerformanceMode(modeIsPerformance)
+        }
+        bypassCard = card
+        wrapper.addView(
+            card,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                context.dp(66)
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+            }
+        )
+        lane.addView(wrapper, gridIndex, gridLpInLane)
+        refreshBypassStateAsync(animate = false)
+
+        val layoutListener = ViewTreeObserver.OnPreDrawListener {
+            syncBypassCardGeometry(grid, card)
+            true
+        }
+        grid.viewTreeObserver.addOnPreDrawListener(layoutListener)
+        Log.i(ThemeEntry.TAG, "bypass power card installed below network-accelerate row")
+    }
+
+    private fun syncBypassCardGeometry(grid: ViewGroup, card: BypassPowerCardView) {
+        if (grid.width <= 0 || grid.childCount < 2) return
+        val visibleChildren = ArrayList<View>(grid.childCount)
+        for (i in 0 until grid.childCount) {
+            val child = grid.getChildAt(i)
+            if (child.visibility == View.VISIBLE && child.width > 0 && child.height > 0) {
+                visibleChildren.add(child)
+            }
+        }
+        if (visibleChildren.isEmpty()) return
+
+        val bigThreshold = grid.width / 3
+        val bigCards = visibleChildren.filter { it.width > bigThreshold }
+        val smallItems = visibleChildren.filter { it.width <= bigThreshold }
+        if (bigCards.isEmpty()) return
+
+        val cardLeft = bigCards.minOf { it.left }
+        val cardRight = bigCards.maxOf { it.right }
+        val cardWidth = cardRight - cardLeft
+        if (cardWidth <= 0) return
+
+        val bigRows = groupByTopRow(bigCards)
+        val lastBigRow = bigRows.lastOrNull() ?: return
+        val lastBigBottom = lastBigRow.maxOf { it.bottom }
+        val cardHeight = lastBigRow.maxOf { it.height }
+        if (cardHeight <= 0) return
+
+        val sortedLastBig = lastBigRow.sortedBy { it.left }
+        val leftStockCard = sortedLastBig.firstOrNull { child ->
+            textViews(child).any { it.text?.toString()?.contains("网络") == true }
+        } ?: sortedLastBig.first()
+        val rightStockCard = sortedLastBig.firstOrNull { it !== leftStockCard }
+        if (leftStockCard is ViewGroup) {
+            card.applyStyleFromStockCards(leftStockCard, rightStockCard, cardWidth, cardHeight)
+        }
+
+        val stockRowGap = computeStockRowGap(bigRows, smallItems)
+        val targetTop = lastBigBottom + stockRowGap
+        val reservedSpace = cardHeight + stockRowGap
+
+        var needGridRelayout = false
+        if (smallItems.isNotEmpty()) {
+            val smallRows = groupByTopRow(smallItems)
+            val firstSmallRow = smallRows.firstOrNull().orEmpty().toSet()
+            for (item in smallItems) {
+                val lp = item.layoutParams as? ViewGroup.MarginLayoutParams ?: continue
+                val origTop = origSmallItemTopMargins.getOrPut(item) { lp.topMargin }
+                val wantedTop = if (item in firstSmallRow) origTop + reservedSpace else origTop
+                if (lp.topMargin != wantedTop) {
+                    lp.topMargin = wantedTop
+                    item.layoutParams = lp
+                    needGridRelayout = true
+                }
+            }
+        } else {
+            val neededPaddingBottom = reservedSpace + stockRowGap
+            if (grid.paddingBottom < neededPaddingBottom) {
+                grid.setPadding(
+                    grid.paddingLeft,
+                    grid.paddingTop,
+                    grid.paddingRight,
+                    neededPaddingBottom
+                )
+                needGridRelayout = true
+            }
+        }
+        if (needGridRelayout) {
+            grid.requestLayout()
+        }
+
+        val cardLp = card.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (card.visibility != View.VISIBLE ||
+            cardLp.width != cardWidth ||
+            cardLp.height != cardHeight ||
+            cardLp.leftMargin != cardLeft ||
+            cardLp.topMargin != targetTop
+        ) {
+            cardLp.width = cardWidth
+            cardLp.height = cardHeight
+            cardLp.leftMargin = cardLeft
+            cardLp.topMargin = targetTop
+            card.layoutParams = cardLp
+            card.visibility = View.VISIBLE
+            card.requestLayout()
+        }
+    }
+
+    private fun groupByTopRow(views: List<View>): List<List<View>> {
+        val sorted = views.sortedBy { it.top }
+        val tolerance = context.dp(4)
+        val rows = ArrayList<ArrayList<View>>()
+        for (view in sorted) {
+            val last = rows.lastOrNull()
+            if (last == null || view.top > last.first().top + tolerance) {
+                rows.add(arrayListOf(view))
+            } else {
+                last.add(view)
+            }
+        }
+        return rows
+    }
+
+    private fun computeStockRowGap(bigRows: List<List<View>>, smallItems: List<View>): Int {
+        val maxReasonableGap = context.dp(32)
+        if (bigRows.size >= 2) {
+            val gap = bigRows[1].minOf { it.top } - bigRows[0].maxOf { it.bottom }
+            if (gap in 1..maxReasonableGap) return gap
+        }
+        val smallRows = groupByTopRow(smallItems)
+        if (smallRows.size >= 2) {
+            val gap = smallRows[1].minOf { it.top } - smallRows[0].maxOf { it.bottom }
+            if (gap in 1..maxReasonableGap) return gap
+        }
+        return context.dp(10)
+    }
+
+    private fun refreshBypassStateAsync(animate: Boolean) {
+        if (bypassCard == null) return
+        executor.execute {
+            val enabled = BypassChargeController.isEnabled(context)
+            main.post {
+                if (alive && !BypassChargeController.recentlyToggled()) {
+                    bypassCard?.setBypassEnabled(enabled, animate = animate)
+                }
+            }
+        }
     }
 
     private fun applyPanelCorners(layer: View) {
@@ -652,10 +1053,11 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
         }
         if (rows.size < 2) return 0
 
+        val maxNormalGap = context.dp(40)
         val gaps = ArrayList<Int>()
         for (i in 0 until rows.size - 1) {
             val gap = rows[i + 1][0] - rows[i][1]
-            if (gap > 0) gaps.add(gap)
+            if (gap in 1..maxNormalGap) gaps.add(gap)
         }
         if (gaps.isEmpty()) return 0
         gaps.sort()
@@ -739,7 +1141,9 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
         if (historyGeneration != FpsRecorder.historyGeneration) {
             fpsHistory.clear()
             historyGeneration = FpsRecorder.historyGeneration
-            fpsCard?.chart?.setSamples(emptyList())
+            if (chartMetric == ChartMetric.FPS) {
+                fpsCard?.chart?.setSamples(emptyList())
+            }
             return
         }
         val fps = currentFps ?: return
@@ -749,7 +1153,9 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
         while (fpsHistory.isNotEmpty() && now - fpsHistory.first().at > FPS_WINDOW_MS) {
             fpsHistory.removeFirst()
         }
-        fpsCard?.chart?.setSamples(fpsHistory.map { it.fps })
+        if (chartMetric == ChartMetric.FPS) {
+            fpsCard?.chart?.setSamples(fpsHistory.map { it.fps })
+        }
         persistFpsHistory()
     }
 
@@ -761,6 +1167,7 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
     private fun restoreFpsHistory() {
         if (historyRestored) return
         historyRestored = true
+        historyGeneration = FpsRecorder.historyGeneration
         val raw = historyPrefs.getString(FPS_HISTORY_KEY, null) ?: return
         val now = System.currentTimeMillis()
         val restored = ArrayList<FpsPoint>()
@@ -777,7 +1184,9 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
         val points = restored.takeLast(60)
         fpsHistory.clear()
         fpsHistory.addAll(points)
-        fpsCard?.chart?.setSamples(points.map { it.fps })
+        if (chartMetric == ChartMetric.FPS) {
+            fpsCard?.chart?.setSamples(points.map { it.fps })
+        }
         Log.i(
             ThemeEntry.TAG,
             "restored FPS history: points=${points.size} ageMs=${now - points.last().at}"
@@ -811,9 +1220,10 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
 
     private fun startPolling() {
         if (poll != null) return
+        val initialDelayMs = if (detailedCoreUsage || chartMetric != ChartMetric.FPS) 0L else 200L
         poll = executor.scheduleWithFixedDelay(
             { pollOnce() },
-            200L,
+            initialDelayMs,
             1000L,
             TimeUnit.MILLISECONDS
         )
@@ -826,66 +1236,202 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
 
     private fun pollOnce() {
         try {
-            val driver = Telemetry.readGpuSample()
-            val fan = Telemetry.readFan()
+            val chartMode = chartMetric
+            val detailed = detailedCoreUsage
+            val active = visibleMetrics
+
+            val needGpu = !detailed && SidebarMetric.GPU in active
+            val needFan = (!detailed && SidebarMetric.FAN in active) || chartMode == ChartMetric.FAN_RPM
+            val needSocTemp = (!detailed && SidebarMetric.SOC_TEMP in active) || chartMode == ChartMetric.SOC_TEMP
+            val needBatteryTemp = (!detailed && SidebarMetric.BATTERY_TEMP in active) || chartMode == ChartMetric.BATTERY_TEMP
+            val needChargePower = !detailed && SidebarMetric.CHARGE_POWER in active
+            val needSignedPower = chartMode == ChartMetric.CHARGE_POWER
+            val needPing = chartMode == ChartMetric.PING
+
+            val cores = if (detailed) Telemetry.readCpuCoreUsages() else null
+            val now = SystemClock.elapsedRealtime()
+            val native = if (needGpu) {
+                nativeGpuPercent.takeIf { nativeGpuAt > 0L && now - nativeGpuAt < 2500L }
+            } else {
+                null
+            }
+            val driver = if (needGpu && (native == null || native <= 0.0)) {
+                Telemetry.readGpuSample()
+            } else {
+                null
+            }
+            val fan = if (needFan) Telemetry.readFan() else null
+            val socTemp = if (needSocTemp) Telemetry.readSocTempCelsius() else null
+            val battery = if (needBatteryTemp || needChargePower || needSignedPower) {
+                Telemetry.readBatteryTelemetry(
+                    context = context,
+                    needTemp = needBatteryTemp,
+                    needPower = needChargePower,
+                    needSignedPower = needSignedPower
+                )
+            } else {
+                null
+            }
+            val pingMs = if (needPing) Telemetry.readPingMs() else null
+            val bypassLive = if (bypassCard != null && !BypassChargeController.recentlyToggled()) {
+                BypassChargeController.isEnabled(context)
+            } else {
+                null
+            }
+
             main.post {
                 if (!alive) return@post
+                if (bypassLive != null && !BypassChargeController.recentlyToggled()) {
+                    bypassCard?.setBypassEnabled(bypassLive, animate = true)
+                }
                 recordFpsSample()
 
-                val now = SystemClock.elapsedRealtime()
-                val native = nativeGpuPercent.takeIf { nativeGpuAt > 0L && now - nativeGpuAt < 2500L }
-                val chosen = when {
-                    native != null && native > 0.0 -> native
-                    driver != null && driver.percent > 0.0 -> driver.percent
-                    native != null -> native
-                    driver != null -> driver.percent
-                    else -> null
+                if (chartMode != ChartMetric.FPS && chartMode == chartMetric) {
+                    renderCustomChart(
+                        mode = chartMode,
+                        socTemp = socTemp,
+                        batteryTemp = battery?.tempCelsius,
+                        chargePower = battery?.signedPowerWatts,
+                        fanRpm = fan?.rpm,
+                        pingMs = pingMs
+                    )
                 }
-                if (driver != null && driver.percent > 0.0 && driver.source != lastGpuSource) {
-                    lastGpuSource = driver.source
-                    Log.i(ThemeEntry.TAG, "GPU sysfs source=${driver.source} value=${driver.percent}")
+
+                if (detailed && detailedCoreUsage && cores != null) {
+                    renderCpuCores(cores)
+                } else if (!detailed && !detailedCoreUsage) {
+                    if (needGpu) {
+                        val chosen = when {
+                            native != null && native > 0.0 -> native
+                            driver != null && driver.percent > 0.0 -> driver.percent
+                            native != null -> native
+                            driver != null -> driver.percent
+                            else -> null
+                        }
+                        if (driver != null && driver.percent > 0.0 && driver.source != lastGpuSource) {
+                            lastGpuSource = driver.source
+                            Log.i(ThemeEntry.TAG, "GPU sysfs source=${driver.source} value=${driver.percent}")
+                        }
+                        renderGpu(chosen)
+                    }
+                    if (SidebarMetric.FAN in active) {
+                        if (fan != null && fan.source != null && fan.source != lastFanSource) {
+                            lastFanSource = fan.source
+                            Log.i(ThemeEntry.TAG, "Fan source=${fan.source} rpm=${fan.rpm} level=${fan.targetLevel}")
+                        }
+                        renderFan(fan)
+                    }
+                    if (SidebarMetric.SOC_TEMP in active) {
+                        renderSocTemp(socTemp)
+                    }
+                    if (SidebarMetric.BATTERY_TEMP in active) {
+                        renderBatteryTemp(battery?.tempCelsius)
+                    }
+                    if (SidebarMetric.CHARGE_POWER in active) {
+                        renderChargePower(battery?.chargePowerWatts)
+                    }
                 }
-                renderGpu(chosen)
-                renderFan(fan)
             }
         } catch (t: Throwable) {
             Log.w(ThemeEntry.TAG, "telemetry poll failed", t)
         }
     }
 
+    private fun restoreCustomChartHistory(mode: ChartMetric) {
+        val card = fpsCard ?: return
+        val samples = ChartRecorder.getSamples(context, mode)
+        card.chart.setSamples(samples)
+        val latest = ChartRecorder.getLatestSample(context, mode)
+        if (latest != null) {
+            card.setCustomValue(formatChartValue(mode, latest.toDouble()))
+        }
+    }
+
+    private fun formatChartValue(mode: ChartMetric, value: Double): String? {
+        return when (mode) {
+            ChartMetric.FPS -> null
+            ChartMetric.SOC_TEMP,
+            ChartMetric.BATTERY_TEMP -> formatMetricDecimal(value)
+            ChartMetric.CHARGE_POWER -> when {
+                value > 0.05 -> "+${formatMetricDecimal(value)}"
+                value < -0.05 -> "-${formatMetricDecimal(abs(value))}"
+                else -> "0.0"
+            }
+            ChartMetric.FAN_RPM -> "${Math.round(value)}"
+            ChartMetric.PING -> "${Math.round(value)}"
+        }
+    }
+
+    private fun renderCustomChart(
+        mode: ChartMetric,
+        socTemp: Double?,
+        batteryTemp: Double?,
+        chargePower: Double?,
+        fanRpm: Int?,
+        pingMs: Double?
+    ) {
+        val card = fpsCard ?: return
+        val sample: Double? = when (mode) {
+            ChartMetric.FPS -> null
+            ChartMetric.SOC_TEMP -> socTemp
+            ChartMetric.BATTERY_TEMP -> batteryTemp
+            ChartMetric.CHARGE_POWER -> chargePower
+            ChartMetric.FAN_RPM -> fanRpm?.toDouble()
+            ChartMetric.PING -> pingMs
+        }
+        val formatted = if (sample == null || sample.isNaN()) {
+            null
+        } else {
+            formatChartValue(mode, sample)
+        }
+        card.setCustomValue(formatted)
+
+        val samples = if (sample != null && !sample.isNaN()) {
+            ChartRecorder.appendSample(context, mode, sample.toFloat())
+        } else {
+            ChartRecorder.getSamples(context, mode)
+        }
+        card.chart.setSamples(samples)
+    }
+
     private fun renderGpu(percent: Double?) {
-        val view = gpuValue ?: return
-        val bar = gpuBar ?: return
+        val metric = gpuMetric ?: return
+        val view = metric.value
+        val bar = metric.bar
         if (percent == null || percent.isNaN()) {
             view.text = "无数据"
             view.alpha = 0.55f
-            gpuUnit?.visibility = View.GONE
+            metric.unit.visibility = View.GONE
             bar.setMetric(0f, false)
-            gpuRoot?.contentDescription = "GPU 利用率 无数据"
+            metric.root.contentDescription = "GPU 利用率 无数据"
         } else {
             val value = percent.coerceIn(0.0, 100.0)
             view.text = "${Math.round(value)}"
             view.alpha = 1f
-            gpuUnit?.visibility = View.VISIBLE
+            metric.unit.visibility = View.VISIBLE
             bar.setMetric(value.toFloat() / 100f, true)
-            gpuRoot?.contentDescription = "GPU 利用率 ${Math.round(value)}%"
+            metric.root.contentDescription = "GPU 利用率 ${Math.round(value)}%"
         }
     }
 
     private fun renderFan(state: FanState?) {
-        val view = fanValue ?: return
-        val bar = fanBar ?: return
+        val metric = fanMetric ?: return
+        val view = metric.value
+        val bar = metric.bar
         val rpm = state?.rpm
         if (rpm == null) {
+            if (fanShowingNoData) return
+            fanShowingNoData = true
             view.text = "无数据"
             view.alpha = 0.55f
-            fanUnit?.visibility = View.GONE
+            metric.unit.visibility = View.GONE
             bar.setMetric(0f, false)
-            fanRoot?.contentDescription = "风扇转速 无数据"
+            metric.root.contentDescription = "风扇转速 无数据"
         } else {
+            fanShowingNoData = false
             view.text = "$rpm"
             view.alpha = 1f
-            fanUnit?.visibility = View.VISIBLE
+            metric.unit.visibility = View.VISIBLE
             val targetLevel = state.targetLevel
             val fraction = if (targetLevel != null) {
                 targetLevel.coerceIn(0, FAN_LEVEL_MAX) / FAN_LEVEL_MAX.toFloat()
@@ -893,7 +1439,126 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
                 rpm.toFloat() / FAN_RPM_FALLBACK_FULL_SCALE
             }
             bar.setMetric(fraction.coerceIn(0f, 1f), true)
-            fanRoot?.contentDescription = "风扇转速 $rpm RPM"
+            metric.root.contentDescription = "风扇转速 $rpm RPM"
+        }
+    }
+
+    private fun renderSocTemp(celsius: Double?) {
+        val metric = socTempMetric ?: return
+        val view = metric.value
+        val bar = metric.bar
+        if (celsius == null || celsius.isNaN()) {
+            if (socTempShowingNoData) return
+            socTempShowingNoData = true
+            view.text = "无数据"
+            view.alpha = 0.55f
+            metric.unit.visibility = View.GONE
+            bar.setMetric(0f, false)
+            metric.root.contentDescription = "SoC 温度 无数据"
+        } else {
+            socTempShowingNoData = false
+            val text = formatMetricDecimal(celsius)
+            view.text = text
+            view.alpha = 1f
+            metric.unit.visibility = View.VISIBLE
+            val fraction = ((celsius - SOC_TEMP_MIN_C) / (SOC_TEMP_MAX_C - SOC_TEMP_MIN_C))
+                .toFloat()
+                .coerceIn(0f, 1f)
+            bar.setMetric(fraction, true)
+            metric.root.contentDescription = "SoC 温度 ${text}°C"
+        }
+    }
+
+    private fun renderBatteryTemp(celsius: Double?) {
+        val metric = batteryTempMetric ?: return
+        val view = metric.value
+        val bar = metric.bar
+        if (celsius == null || celsius.isNaN()) {
+            if (batteryTempShowingNoData) return
+            batteryTempShowingNoData = true
+            view.text = "无数据"
+            view.alpha = 0.55f
+            metric.unit.visibility = View.GONE
+            bar.setMetric(0f, false)
+            metric.root.contentDescription = "电池温度 无数据"
+        } else {
+            batteryTempShowingNoData = false
+            val text = formatMetricDecimal(celsius)
+            view.text = text
+            view.alpha = 1f
+            metric.unit.visibility = View.VISIBLE
+            val fraction = ((celsius - BATTERY_TEMP_MIN_C) / (BATTERY_TEMP_MAX_C - BATTERY_TEMP_MIN_C))
+                .toFloat()
+                .coerceIn(0f, 1f)
+            bar.setMetric(fraction, true)
+            metric.root.contentDescription = "电池温度 ${text}°C"
+        }
+    }
+
+    private fun renderChargePower(watts: Double?) {
+        val metric = chargePowerMetric ?: return
+        val view = metric.value
+        val bar = metric.bar
+        if (watts == null || watts.isNaN()) {
+            if (chargePowerShowingNoData) return
+            chargePowerShowingNoData = true
+            view.text = "无数据"
+            view.alpha = 0.55f
+            metric.unit.visibility = View.GONE
+            bar.setMetric(0f, false)
+            metric.root.contentDescription = "充电功率 无数据"
+        } else {
+            chargePowerShowingNoData = false
+            val text = formatMetricDecimal(watts)
+            view.text = text
+            view.alpha = 1f
+            metric.unit.visibility = View.VISIBLE
+            val fraction = (watts / CHARGE_POWER_FULL_SCALE_W).toFloat().coerceIn(0f, 1f)
+            bar.setMetric(fraction, true)
+            metric.root.contentDescription = "充电功率 ${text}W"
+        }
+    }
+
+    private fun renderCpuCores(cores: List<CpuCoreUsage>) {
+        val expanded = ensureCoreMetricsCreated(cores.size)
+        if (expanded && installed && detailedCoreUsage) {
+            rebuildMetricGrid()
+            applyNativeBarGeometry()
+            if (modeInitialized) {
+                allCustomBars().forEach { it.setPerformanceMode(modeIsPerformance) }
+            }
+        }
+        for (sample in cores) {
+            val metric = coreMetrics.getOrNull(sample.coreIndex) ?: continue
+            renderCoreCell(metric, sample.coreIndex, sample.percent)
+        }
+    }
+
+    private fun renderCoreCell(metric: MetricViews, coreIndex: Int, percent: Double?) {
+        val view = metric.value
+        val bar = metric.bar
+        if (percent == null || percent.isNaN()) {
+            view.text = "无数据"
+            view.alpha = 0.55f
+            metric.unit.visibility = View.GONE
+            bar.setMetric(0f, false)
+            metric.root.contentDescription = "CPU$coreIndex 利用率 无数据"
+        } else {
+            val value = percent.coerceIn(0.0, 100.0)
+            val rounded = Math.round(value)
+            view.text = "$rounded"
+            view.alpha = 1f
+            metric.unit.visibility = View.VISIBLE
+            bar.setMetric(value.toFloat() / 100f, true)
+            metric.root.contentDescription = "CPU$coreIndex 利用率 ${rounded}%"
+        }
+    }
+
+    private fun formatMetricDecimal(value: Double): String {
+        return if (value >= 100.0) {
+            "${Math.round(value)}"
+        } else {
+            String.format(java.util.Locale.US, "%.1f", value)
         }
     }
 
@@ -912,7 +1577,8 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
     }
 
     private fun updateModePalette() {
-        if (gpuBar == null || fanBar == null) return
+        val bars = allCustomBars()
+        if (bars.isEmpty()) return
 
         var selected: Boolean? = null
         if (modeGroup == null) modeGroup = findViewById<RadioGroup>("rg_mode")
@@ -972,13 +1638,12 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
         modeIsPerformance = finalSelected
         if (changingMode) {
             // Copy the stock PerformanceUsageBarView mode-switch pop.
-            gpuBar?.animateModeChange(finalSelected)
-            fanBar?.animateModeChange(finalSelected)
+            bars.forEach { it.animateModeChange(finalSelected) }
         } else {
-            gpuBar?.setPerformanceMode(finalSelected)
-            fanBar?.setPerformanceMode(finalSelected)
+            bars.forEach { it.setPerformanceMode(finalSelected) }
         }
         fpsCard?.chart?.setPerformanceMode(finalSelected)
+        bypassCard?.setPerformanceMode(finalSelected)
         Log.i(
             ThemeEntry.TAG,
             "bar palette mode=${if (finalSelected) "performance" else "balanced"}"
@@ -1055,6 +1720,11 @@ internal class PanelTheme(private val root: ViewGroup) : View.OnAttachStateChang
     companion object {
         private const val FAN_LEVEL_MAX = 4
         private const val FAN_RPM_FALLBACK_FULL_SCALE = 22000f
+        private const val SOC_TEMP_MIN_C = 20.0
+        private const val SOC_TEMP_MAX_C = 95.0
+        private const val BATTERY_TEMP_MIN_C = 20.0
+        private const val BATTERY_TEMP_MAX_C = 55.0
+        private const val CHARGE_POWER_FULL_SCALE_W = 100.0
         private const val FPS_WINDOW_MS = 60_000L
         private const val PREFS_NAME = "hgt_perftheme_history"
         private const val FPS_HISTORY_KEY = "fps_1min"

@@ -11,7 +11,6 @@ import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -29,15 +28,21 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -84,12 +89,15 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.Dp
@@ -97,13 +105,24 @@ import androidx.compose.ui.unit.TextUnit
 import com.qingmoink.hypersidebar.ui.AppController
 import com.qingmoink.hypersidebar.ui.BackgroundKind
 import com.qingmoink.hypersidebar.ui.CropActivity
+import com.qingmoink.hypersidebar.ui.MiuixPageTransition
 import com.qingmoink.hypersidebar.ui.PerfMiuixTheme
 import com.qingmoink.hypersidebar.ui.RuntimeStatus
 import com.qingmoink.hypersidebar.ui.AppThemeMode
 import com.qingmoink.hypersidebar.ui.AppThemePrefs
 import com.qingmoink.hypersidebar.ui.AppLanguage
 import com.qingmoink.hypersidebar.ui.AppLanguagePrefs
+import com.qingmoink.hypersidebar.ui.BarBlurTarget
+import com.qingmoink.hypersidebar.ui.BarMaterialStyle
 import com.qingmoink.hypersidebar.ui.LocalAppEnglish
+import com.qingmoink.hypersidebar.ui.LocalBarBlurEnabled
+import com.qingmoink.hypersidebar.ui.LocalBarMaterialStyle
+import com.qingmoink.hypersidebar.ui.NavBarLabelMode
+import com.qingmoink.hypersidebar.ui.NavBarStyle
+import com.qingmoink.hypersidebar.ui.barBackdropSource
+import com.qingmoink.hypersidebar.ui.barBlurModifier
+import com.qingmoink.hypersidebar.ui.isBarBlurSupported
+import com.qingmoink.hypersidebar.ui.rememberBarBackdrop
 import com.qingmoink.hypersidebar.ui.UpdateCheckResult
 import com.qingmoink.hypersidebar.ui.checkForUpdate
 import com.qingmoink.hypersidebar.ui.localized
@@ -118,9 +137,14 @@ import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
+import top.yukonga.miuix.kmp.basic.FloatingNavigationBar
+import top.yukonga.miuix.kmp.basic.FloatingNavigationBarDefaults
+import top.yukonga.miuix.kmp.basic.FloatingNavigationBarItem
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.NavigationBar
+import top.yukonga.miuix.kmp.basic.NavigationBarDefaults
+import top.yukonga.miuix.kmp.basic.NavigationBarDisplayMode
 import top.yukonga.miuix.kmp.basic.NavigationBarItem
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
@@ -239,6 +263,13 @@ private fun PerfThemeRoot() {
     val context = LocalContext.current
     val view = LocalView.current
     var themeMode by remember { mutableStateOf(AppThemePrefs.load(context)) }
+    var navBarStyle by remember { mutableStateOf(AppThemePrefs.loadNavBarStyle(context)) }
+    var navBarLabelMode by remember { mutableStateOf(AppThemePrefs.loadNavBarLabelMode(context)) }
+    var barBlurEnabled by remember { mutableStateOf(AppThemePrefs.loadBlurEnabled(context)) }
+    var barMaterialStyle by remember { mutableStateOf(AppThemePrefs.loadBarMaterial(context)) }
+    var predictiveBackEnabled by remember {
+        mutableStateOf(AppThemePrefs.loadPredictiveBack(context))
+    }
     var language by remember { mutableStateOf(AppLanguagePrefs.load(context)) }
     val systemEnglish = !LocalConfiguration.current.locales[0].language.startsWith("zh")
     val english = when (language) {
@@ -260,7 +291,9 @@ private fun PerfThemeRoot() {
     }
     CompositionLocalProvider(
         LocalPerfDark provides dark,
-        LocalAppEnglish provides english
+        LocalAppEnglish provides english,
+        LocalBarBlurEnabled provides barBlurEnabled,
+        LocalBarMaterialStyle provides barMaterialStyle
     ) {
         PerfMiuixTheme(themeMode) {
             PerfThemeApp(
@@ -268,6 +301,31 @@ private fun PerfThemeRoot() {
                 onThemeModeChange = { mode ->
                     themeMode = mode
                     AppThemePrefs.save(context, mode)
+                },
+                navBarStyle = navBarStyle,
+                onNavBarStyleChange = { style ->
+                    navBarStyle = style
+                    AppThemePrefs.saveNavBarStyle(context, style)
+                },
+                navBarLabelMode = navBarLabelMode,
+                onNavBarLabelModeChange = { mode ->
+                    navBarLabelMode = mode
+                    AppThemePrefs.saveNavBarLabelMode(context, mode)
+                },
+                barBlurEnabled = barBlurEnabled,
+                onBarBlurChange = { enabled ->
+                    barBlurEnabled = enabled
+                    AppThemePrefs.saveBlurEnabled(context, enabled)
+                },
+                barMaterialStyle = barMaterialStyle,
+                onBarMaterialStyleChange = { style ->
+                    barMaterialStyle = style
+                    AppThemePrefs.saveBarMaterial(context, style)
+                },
+                predictiveBackEnabled = predictiveBackEnabled,
+                onPredictiveBackChange = { enabled ->
+                    predictiveBackEnabled = enabled
+                    AppThemePrefs.savePredictiveBack(context, enabled)
                 },
                 language = language,
                 onLanguageChange = { newLanguage ->
@@ -283,6 +341,16 @@ private fun PerfThemeRoot() {
 private fun PerfThemeApp(
     themeMode: AppThemeMode,
     onThemeModeChange: (AppThemeMode) -> Unit,
+    navBarStyle: NavBarStyle,
+    onNavBarStyleChange: (NavBarStyle) -> Unit,
+    navBarLabelMode: NavBarLabelMode,
+    onNavBarLabelModeChange: (NavBarLabelMode) -> Unit,
+    barBlurEnabled: Boolean,
+    onBarBlurChange: (Boolean) -> Unit,
+    barMaterialStyle: BarMaterialStyle,
+    onBarMaterialStyleChange: (BarMaterialStyle) -> Unit,
+    predictiveBackEnabled: Boolean,
+    onPredictiveBackChange: (Boolean) -> Unit,
     language: AppLanguage,
     onLanguageChange: (AppLanguage) -> Unit
 ) {
@@ -371,33 +439,50 @@ private fun PerfThemeApp(
     )
 
     var restartDialog by remember { mutableStateOf(RestartDialogState.Hidden) }
+    var renderedRestartDialog by remember { mutableStateOf(RestartDialogState.Confirm) }
     var rootChecking by remember { mutableStateOf(false) }
+    fun showRestartDialog(state: RestartDialogState) {
+        if (state != RestartDialogState.Hidden) {
+            renderedRestartDialog = state
+        }
+        restartDialog = state
+    }
     fun requestRestartScope() {
         if (rootChecking) return
         rootChecking = true
-        restartDialog = RestartDialogState.Checking
         scope.launch {
+            val checkingNoticeJob = launch {
+                delay(250L)
+                if (rootChecking && restartDialog == RestartDialogState.Hidden) {
+                    showRestartDialog(RestartDialogState.Checking)
+                }
+            }
             try {
                 val hasRoot = controller.hasRoot()
-                restartDialog = if (hasRoot) {
-                    RestartDialogState.Confirm
-                } else {
-                    RestartDialogState.NoRoot
-                }
+                checkingNoticeJob.cancel()
+                showRestartDialog(
+                    if (hasRoot) {
+                        RestartDialogState.Confirm
+                    } else {
+                        RestartDialogState.NoRoot
+                    }
+                )
             } catch (t: Throwable) {
+                checkingNoticeJob.cancel()
                 if (t is kotlinx.coroutines.CancellationException) throw t
-                restartDialog = RestartDialogState.NoRoot
+                showRestartDialog(RestartDialogState.NoRoot)
             } finally {
+                checkingNoticeJob.cancel()
                 rootChecking = false
             }
         }
     }
     fun executeScopeRestart() {
-        restartDialog = RestartDialogState.Hidden
+        showRestartDialog(RestartDialogState.Hidden)
         scope.launch {
             val ok = controller.restartScopeWithRoot()
             runtimeRefresh++
-            if (!ok) restartDialog = RestartDialogState.Failed
+            if (!ok) showRestartDialog(RestartDialogState.Failed)
         }
     }
     fun selectPage(index: Int) {
@@ -408,75 +493,141 @@ private fun PerfThemeApp(
         }
     }
 
-    var backgroundSettingsOpen by remember { mutableStateOf(false) }
-    var licenseOpen by remember { mutableStateOf(false) }
-    if (backgroundSettingsOpen) {
-        BackgroundSettingsPage(
-            controller = controller,
-            cardColors = cardColors,
-            onBack = { backgroundSettingsOpen = false },
-            onPickPortrait = { pickPortrait.launch("image/*") },
-            onPickLandscape = { pickLandscape.launch("image/*") }
-        )
-    } else {
-        AnimatedContent(
-            targetState = licenseOpen,
-            transitionSpec = {
-                if (targetState) {
-                    (
-                        slideInHorizontally(tween(240)) { it } +
-                            fadeIn(tween(180))
-                        ).togetherWith(
-                        slideOutHorizontally(tween(200)) { -it / 4 } +
-                            fadeOut(tween(140))
-                    )
-                } else {
-                    (
-                        slideInHorizontally(tween(240)) { -it / 4 } +
-                            fadeIn(tween(180))
-                        ).togetherWith(
-                        slideOutHorizontally(tween(200)) { it } +
-                            fadeOut(tween(140))
-                    )
-                }
-            },
-            label = "licensePage"
-        ) { showLicense ->
-            if (showLicense) {
-                LicensePage(
-                    cardColors = cardColors,
-                    onBack = { licenseOpen = false }
-                )
-            } else {
+    var activeSubPage by remember { mutableStateOf(SubPage.None) }
+    MiuixPageTransition(
+        targetState = activeSubPage,
+        depthOf = { it.depth },
+        parentOf = { it.parent },
+        predictiveBackEnabled = predictiveBackEnabled,
+        onBack = {
+            activeSubPage.parent?.let { activeSubPage = it }
+        }
+    ) { subPage ->
+        when (subPage) {
+            SubPage.License -> LicensePage(
+                cardColors = cardColors,
+                onBack = { activeSubPage = SubPage.None }
+            )
+            SubPage.Customization -> CustomizationPage(
+                controller = controller,
+                cardColors = cardColors,
+                onBack = { activeSubPage = SubPage.None },
+                onOpenMetricsSettings = { activeSubPage = SubPage.Metrics },
+                onOpenBackgroundSettings = { activeSubPage = SubPage.Background }
+            )
+            SubPage.Metrics -> MetricsSettingsPage(
+                controller = controller,
+                cardColors = cardColors,
+                onBack = { activeSubPage = SubPage.Customization }
+            )
+            SubPage.Background -> BackgroundSettingsPage(
+                controller = controller,
+                cardColors = cardColors,
+                onBack = { activeSubPage = SubPage.Customization },
+                onPickPortrait = { pickPortrait.launch("image/*") },
+                onPickLandscape = { pickLandscape.launch("image/*") }
+            )
+            SubPage.None -> {
+    val darkUi = LocalPerfDark.current
+    val bottomBackdrop = rememberBarBackdrop(barBlurEnabled)
+    val navTabs = listOf(
+        Triple(0, MiuixIcons.Home, tr("首页", "Home")),
+        Triple(1, MiuixIcons.Settings, tr("设置", "Settings")),
+        Triple(2, MiuixIcons.Info, tr("关于", "About"))
+    )
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = selectedTab == 0,
-                    onClick = { selectPage(0) },
-                    icon = MiuixIcons.Home,
-                    label = tr("首页", "Home")
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 1,
-                    onClick = { selectPage(1) },
-                    icon = MiuixIcons.Settings,
-                    label = tr("设置", "Settings")
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { selectPage(2) },
-                    icon = MiuixIcons.Info,
-                    label = tr("关于", "About")
-                )
+            when (navBarStyle) {
+                NavBarStyle.Standard -> {
+                    val displayMode = when (navBarLabelMode) {
+                        NavBarLabelMode.IconOnly -> NavigationBarDisplayMode.IconOnly
+                        NavBarLabelMode.IconAndText, NavBarLabelMode.TextOnly ->
+                            NavigationBarDisplayMode.IconAndText
+                    }
+                    NavigationBar(
+                        modifier = barBlurModifier(
+                            backdrop = bottomBackdrop,
+                            dark = darkUi,
+                            target = BarBlurTarget.BottomBar
+                        ),
+                        color = if (bottomBackdrop != null) {
+                            Color.Transparent
+                        } else {
+                            MiuixTheme.colorScheme.surface
+                        },
+                        showDivider = bottomBackdrop == null,
+                        mode = displayMode
+                    ) {
+                        navTabs.forEach { (index, icon, label) ->
+                            if (navBarLabelMode == NavBarLabelMode.TextOnly) {
+                                NavigationBarTextItem(
+                                    selected = selectedTab == index,
+                                    onClick = { selectPage(index) },
+                                    label = label
+                                )
+                            } else {
+                                NavigationBarItem(
+                                    selected = selectedTab == index,
+                                    onClick = { selectPage(index) },
+                                    icon = icon,
+                                    label = label
+                                )
+                            }
+                        }
+                    }
+                }
+                NavBarStyle.Floating -> {
+                    FloatingNavigationBar(
+                        modifier = barBlurModifier(
+                            backdrop = bottomBackdrop,
+                            dark = darkUi,
+                            target = BarBlurTarget.FloatingBar
+                        ),
+                        color = if (bottomBackdrop != null) {
+                            Color.Transparent
+                        } else {
+                            MiuixTheme.colorScheme.surfaceContainer
+                        }
+                    ) {
+                        navTabs.forEach { (index, icon, label) ->
+                            when (navBarLabelMode) {
+                                NavBarLabelMode.IconOnly -> {
+                                    FloatingNavigationBarItem(
+                                        selected = selectedTab == index,
+                                        onClick = { selectPage(index) },
+                                        icon = icon,
+                                        label = label
+                                    )
+                                }
+                                NavBarLabelMode.IconAndText -> {
+                                    FloatingNavigationBarIconAndTextItem(
+                                        selected = selectedTab == index,
+                                        onClick = { selectPage(index) },
+                                        icon = icon,
+                                        label = label
+                                    )
+                                }
+                                NavBarLabelMode.TextOnly -> {
+                                    FloatingNavigationBarTextItem(
+                                        selected = selectedTab == index,
+                                        onClick = { selectPage(index) },
+                                        label = label
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     ) { outerPadding ->
         val bottomPadding = outerPadding.calculateBottomPadding()
         HorizontalPager(
             state = pagerState,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .barBackdropSource(bottomBackdrop),
             flingBehavior = pagerFlingBehavior,
             overscrollEffect = null
         ) { page ->
@@ -506,9 +657,19 @@ private fun PerfThemeApp(
                         scrollBehavior = behavior,
                         themeMode = themeMode,
                         onThemeModeChange = onThemeModeChange,
+                        navBarStyle = navBarStyle,
+                        onNavBarStyleChange = onNavBarStyleChange,
+                        navBarLabelMode = navBarLabelMode,
+                        onNavBarLabelModeChange = onNavBarLabelModeChange,
+                        barBlurEnabled = barBlurEnabled,
+                        onBarBlurChange = onBarBlurChange,
+                        barMaterialStyle = barMaterialStyle,
+                        onBarMaterialStyleChange = onBarMaterialStyleChange,
+                        predictiveBackEnabled = predictiveBackEnabled,
+                        onPredictiveBackChange = onPredictiveBackChange,
                         language = language,
                         onLanguageChange = onLanguageChange,
-                        onOpenBackgroundSettings = { backgroundSettingsOpen = true },
+                        onOpenCustomization = { activeSubPage = SubPage.Customization }
                     )
                 }
                 else -> PageScaffold(
@@ -520,63 +681,69 @@ private fun PerfThemeApp(
                         cardColors = cardColors,
                         contentPadding = padding,
                         scrollBehavior = behavior,
-                        onOpenLicenses = { licenseOpen = true }
+                        onOpenLicenses = { activeSubPage = SubPage.License }
                     )
                 }
             }
         }
     }
-    }
-    }
+            }
+        }
     }
 
-    when (restartDialog) {
-        RestartDialogState.Checking -> {
-            WindowDialog(
-                show = true,
-                title = tr("正在检查root权限", "Checking root access"),
-                summary = tr(
-                    "请在弹出的 root 授权窗口中允许本模块。",
-                    "Allow this module in the root authorization window."
-                ),
-                onDismissRequest = {}
-            ) {
+    val showRestartDialog = restartDialog != RestartDialogState.Hidden
+    val restartDialogTitle = when (renderedRestartDialog) {
+        RestartDialogState.Checking -> tr("正在检查root权限", "Checking root access")
+        RestartDialogState.NoRoot -> tr("未获取root权限", "Root access not granted")
+        RestartDialogState.Confirm -> tr("确认重启作用域应用？", "Restart scoped apps?")
+        RestartDialogState.Failed -> tr("重启失败", "Restart failed")
+        RestartDialogState.Hidden -> ""
+    }
+    val restartDialogSummary = when (renderedRestartDialog) {
+        RestartDialogState.Checking -> tr(
+            "请在弹出的 root 授权窗口中允许本模块。",
+            "Allow this module in the root authorization window."
+        )
+        RestartDialogState.NoRoot -> tr(
+            "重启作用域需要 root 权限，当前未获取。",
+            "Restarting the scope requires root access, which is not available."
+        )
+        RestartDialogState.Confirm -> tr(
+            "重启后相关应用会暂时关闭，并在下次使用时重新启动。",
+            "Scoped apps will close temporarily and restart when used again."
+        )
+        RestartDialogState.Failed -> controller.message
+            ?: tr("无法执行重启作用域命令", "Could not execute the scope restart command")
+        RestartDialogState.Hidden -> ""
+    }
+    WindowDialog(
+        show = showRestartDialog,
+        title = restartDialogTitle,
+        summary = restartDialogSummary,
+        onDismissRequest = {
+            if (restartDialog != RestartDialogState.Checking) {
+                showRestartDialog(RestartDialogState.Hidden)
+            }
+        }
+    ) {
+        when (renderedRestartDialog) {
+            RestartDialogState.Checking -> {
                 Text(
                     text = tr("请稍候…", "Please wait…"),
                     fontSize = 14.sp,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                 )
             }
-        }
-        RestartDialogState.NoRoot -> {
-            WindowDialog(
-                show = true,
-                title = tr("未获取root权限", "Root access not granted"),
-                summary = tr(
-                    "重启作用域需要 root 权限，当前未获取。",
-                    "Restarting the scope requires root access, which is not available."
-                ),
-                onDismissRequest = { restartDialog = RestartDialogState.Hidden }
-            ) {
+            RestartDialogState.NoRoot, RestartDialogState.Failed -> {
                 Button(
-                    onClick = { restartDialog = RestartDialogState.Hidden },
+                    onClick = { showRestartDialog(RestartDialogState.Hidden) },
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColorsPrimary()
                 ) {
                     Text(tr("确定", "OK"))
                 }
             }
-        }
-        RestartDialogState.Confirm -> {
-            WindowDialog(
-                show = true,
-                title = tr("确认重启作用域应用？", "Restart scoped apps?"),
-                summary = tr(
-                    "重启后相关应用会暂时关闭，并在下次使用时重新启动。",
-                    "Scoped apps will close temporarily and restart when used again."
-                ),
-                onDismissRequest = { restartDialog = RestartDialogState.Hidden }
-            ) {
+            RestartDialogState.Confirm -> {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Text(
                         text = tr("手机管家", "Security Center"),
@@ -591,12 +758,9 @@ private fun PerfThemeApp(
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Button(
-                            onClick = { restartDialog = RestartDialogState.Hidden },
+                            onClick = { showRestartDialog(RestartDialogState.Hidden) },
                             modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(
-                                color = Color(0xFF3A3A3C),
-                                contentColor = Color.White
-                            )
+                            colors = ButtonDefaults.buttonColors()
                         ) {
                             Text(tr("取消", "Cancel"))
                         }
@@ -610,25 +774,8 @@ private fun PerfThemeApp(
                     }
                 }
             }
+            RestartDialogState.Hidden -> Unit
         }
-        RestartDialogState.Failed -> {
-            WindowDialog(
-                show = true,
-                title = tr("重启失败", "Restart failed"),
-                summary = controller.message
-                    ?: tr("无法执行重启作用域命令", "Could not execute the scope restart command"),
-                onDismissRequest = { restartDialog = RestartDialogState.Hidden }
-            ) {
-                Button(
-                    onClick = { restartDialog = RestartDialogState.Hidden },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColorsPrimary()
-                ) {
-                    Text(tr("确定", "OK"))
-                }
-            }
-        }
-        RestartDialogState.Hidden -> Unit
     }
 }
 
@@ -656,6 +803,124 @@ private sealed class UpdateUiState {
 }
 
 @Composable
+private fun RowScope.NavigationBarTextItem(
+    selected: Boolean,
+    onClick: () -> Unit,
+    label: String
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val alpha = when {
+        selected && pressed -> NavigationBarDefaults.SelectedPressedAlpha
+        selected -> 1f
+        pressed -> NavigationBarDefaults.UnselectedPressedAlpha
+        else -> NavigationBarDefaults.UnselectedAlpha
+    }
+    Box(
+        modifier = Modifier
+            .weight(1f)
+            .height(NavigationBarDefaults.ItemHeight)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Tab,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = 14.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = MiuixTheme.colorScheme.onSurfaceContainer.copy(alpha = alpha),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun FloatingNavigationBarIconAndTextItem(
+    selected: Boolean,
+    onClick: () -> Unit,
+    icon: ImageVector,
+    label: String
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val alpha = when {
+        selected && pressed -> FloatingNavigationBarDefaults.SelectedPressedAlpha
+        selected -> 1f
+        pressed -> FloatingNavigationBarDefaults.UnselectedPressedAlpha
+        else -> FloatingNavigationBarDefaults.UnselectedAlpha
+    }
+    val tint = MiuixTheme.colorScheme.onSurfaceContainer.copy(alpha = alpha)
+    Column(
+        modifier = Modifier
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Tab,
+                onClick = onClick
+            )
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            modifier = Modifier.size(24.dp),
+            tint = tint
+        )
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun FloatingNavigationBarTextItem(
+    selected: Boolean,
+    onClick: () -> Unit,
+    label: String
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val alpha = when {
+        selected && pressed -> FloatingNavigationBarDefaults.SelectedPressedAlpha
+        selected -> 1f
+        pressed -> FloatingNavigationBarDefaults.UnselectedPressedAlpha
+        else -> FloatingNavigationBarDefaults.UnselectedAlpha
+    }
+    Box(
+        modifier = Modifier
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Tab,
+                onClick = onClick
+            )
+            .padding(horizontal = 12.dp, vertical = 14.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = 14.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = MiuixTheme.colorScheme.onSurfaceContainer.copy(alpha = alpha),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
 private fun PageScaffold(
     title: String,
     bottomPadding: Dp,
@@ -663,11 +928,24 @@ private fun PageScaffold(
     content: @Composable (PaddingValues, ScrollBehavior) -> Unit
 ) {
     val scrollBehavior = MiuixScrollBehavior()
+    val darkUi = LocalPerfDark.current
+    val layoutDirection = LocalLayoutDirection.current
+    val topBackdrop = rememberBarBackdrop(LocalBarBlurEnabled.current)
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         topBar = {
             TopAppBar(
                 title = title,
+                modifier = barBlurModifier(
+                    backdrop = topBackdrop,
+                    dark = darkUi,
+                    target = BarBlurTarget.TopBar
+                ),
+                color = if (topBackdrop != null) {
+                    Color.Transparent
+                } else {
+                    MiuixTheme.colorScheme.surface
+                },
                 scrollBehavior = scrollBehavior,
                 actions = {
                     IconButton(onClick = onRestartClick) {
@@ -682,12 +960,18 @@ private fun PageScaffold(
         },
         contentWindowInsets = WindowInsets(0, 0, 0, 0)
     ) { innerPadding ->
+        val mergedPadding = PaddingValues(
+            start = innerPadding.calculateStartPadding(layoutDirection),
+            top = innerPadding.calculateTopPadding(),
+            end = innerPadding.calculateEndPadding(layoutDirection),
+            bottom = innerPadding.calculateBottomPadding() + bottomPadding
+        )
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(bottom = bottomPadding)
+                .barBackdropSource(topBackdrop)
         ) {
-            content(innerPadding, scrollBehavior)
+            content(mergedPadding, scrollBehavior)
         }
     }
 }
@@ -1013,12 +1297,23 @@ private fun SettingsPage(
     scrollBehavior: ScrollBehavior,
     themeMode: AppThemeMode,
     onThemeModeChange: (AppThemeMode) -> Unit,
+    navBarStyle: NavBarStyle,
+    onNavBarStyleChange: (NavBarStyle) -> Unit,
+    navBarLabelMode: NavBarLabelMode,
+    onNavBarLabelModeChange: (NavBarLabelMode) -> Unit,
+    barBlurEnabled: Boolean,
+    onBarBlurChange: (Boolean) -> Unit,
+    barMaterialStyle: BarMaterialStyle,
+    onBarMaterialStyleChange: (BarMaterialStyle) -> Unit,
+    predictiveBackEnabled: Boolean,
+    onPredictiveBackChange: (Boolean) -> Unit,
     language: AppLanguage,
     onLanguageChange: (AppLanguage) -> Unit,
-    onOpenBackgroundSettings: () -> Unit
+    onOpenCustomization: () -> Unit
 ) {
     val canEdit = controller.service != null
     val english = LocalAppEnglish.current
+    val blurSupported = remember { isBarBlurSupported() }
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -1073,7 +1368,20 @@ private fun SettingsPage(
 
                 Spacer(Modifier.height(12.dp))
                 SmallTitle(
-                    text = tr("主题", "Theme"),
+                    text = tr("自定义", "Customization"),
+                    insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                )
+                Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                    ArrowPreference(
+                        title = tr("自定义选项", "Customization"),
+                        summary = tr("曲线图表、性能数据、背景自定义", "Curve chart, metrics, background"),
+                        onClick = onOpenCustomization
+                    )
+                }
+
+                Spacer(Modifier.height(12.dp))
+                SmallTitle(
+                    text = tr("外观", "Appearance"),
                     insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
                 )
                 Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
@@ -1085,6 +1393,54 @@ private fun SettingsPage(
                         onSelectedIndexChange = { index ->
                             onThemeModeChange(AppThemeMode.entries[index])
                         }
+                    )
+                    WindowDropdownPreference(
+                        title = tr("底部导航栏样式", "Bottom navigation bar style"),
+                        summary = navBarStyle.label(english),
+                        items = NavBarStyle.entries.map { it.label(english) },
+                        selectedIndex = NavBarStyle.entries.indexOf(navBarStyle),
+                        onSelectedIndexChange = { index ->
+                            onNavBarStyleChange(NavBarStyle.entries[index])
+                        }
+                    )
+                    WindowDropdownPreference(
+                        title = tr("底部导航栏标签显示方式", "Bottom bar label display"),
+                        summary = navBarLabelMode.label(english),
+                        items = NavBarLabelMode.entries.map { it.label(english) },
+                        selectedIndex = NavBarLabelMode.entries.indexOf(navBarLabelMode),
+                        onSelectedIndexChange = { index ->
+                            onNavBarLabelModeChange(NavBarLabelMode.entries[index])
+                        }
+                    )
+                    SwitchPreference(
+                        checked = barBlurEnabled && blurSupported,
+                        onCheckedChange = onBarBlurChange,
+                        title = tr("启用模糊效果", "Enable blur effect"),
+                        summary = if (blurSupported) {
+                            tr("为顶栏和底栏启用毛玻璃模糊效果", "Enable frosted glass blur for top and bottom bars")
+                        } else {
+                            tr("当前系统不支持实时模糊（需 Android 13+）", "Real-time blur requires Android 13+")
+                        },
+                        enabled = blurSupported
+                    )
+                    WindowDropdownPreference(
+                        title = tr("材质风格", "Material style"),
+                        summary = barMaterialStyle.label(english),
+                        items = BarMaterialStyle.entries.map { it.label(english) },
+                        selectedIndex = BarMaterialStyle.entries.indexOf(barMaterialStyle),
+                        onSelectedIndexChange = { index ->
+                            onBarMaterialStyleChange(BarMaterialStyle.entries[index])
+                        },
+                        enabled = barBlurEnabled && blurSupported
+                    )
+                    SwitchPreference(
+                        checked = predictiveBackEnabled,
+                        onCheckedChange = onPredictiveBackChange,
+                        title = tr("预测性返回动画", "Predictive back animation"),
+                        summary = tr(
+                            "侧滑返回时跟随手势预览上一页",
+                            "Follow swipe gesture to preview the previous page"
+                        )
                     )
                 }
 
@@ -1105,47 +1461,6 @@ private fun SettingsPage(
                     )
                 }
 
-                Spacer(Modifier.height(12.dp))
-                SmallTitle(
-                    text = tr("背景自定义", "Background"),
-                    insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
-                )
-                Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
-                    SwitchPreference(
-                        checked = controller.backgroundEnabled,
-                        onCheckedChange = { controller.updateBackgroundEnabled(it) },
-                        title = tr("启用自定义背景", "Enable custom background"),
-                        summary = tr(
-                            "显示在侧边栏内容后方，可调不透明度",
-                            "Shown behind sidebar content; opacity is adjustable"
-                        ),
-                        enabled = canEdit
-                    )
-                }
-                if (controller.backgroundEnabled) {
-                    Spacer(Modifier.height(12.dp))
-                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
-                        ArrowPreference(
-                            title = tr("自定义背景设置", "Custom background settings"),
-                            summary = tr(
-                                "效果预览、不透明度、竖屏/横屏图片",
-                                "Preview, opacity, portrait and landscape images"
-                            ),
-                            startAction = {
-                                Icon(
-                                    imageVector = MiuixIcons.Photos,
-                                    contentDescription = null,
-                                    tint = MiuixTheme.colorScheme.onSurface,
-                                    modifier = Modifier
-                                        .padding(end = 6.dp)
-                                        .size(24.dp)
-                                )
-                            },
-                            onClick = onOpenBackgroundSettings,
-                            enabled = canEdit
-                        )
-                    }
-                }
                 val message = controller.message
                 if (message != null) {
                     Text(
@@ -1161,6 +1476,472 @@ private fun SettingsPage(
     }
 }
 
+private enum class SubPage(val depth: Int) {
+    None(0),
+    Customization(1),
+    License(1),
+    Metrics(2),
+    Background(2);
+
+    val parent: SubPage?
+        get() = when (this) {
+            None -> null
+            Customization, License -> None
+            Metrics, Background -> Customization
+        }
+}
+
+@Composable
+private fun CustomizationPage(
+    controller: AppController,
+    cardColors: top.yukonga.miuix.kmp.basic.CardColors,
+    onBack: () -> Unit,
+    onOpenMetricsSettings: () -> Unit,
+    onOpenBackgroundSettings: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val canEdit = controller.service != null
+    val english = LocalAppEnglish.current
+    val scrollBehavior = MiuixScrollBehavior()
+    val darkUi = LocalPerfDark.current
+    val topBackdrop = rememberBarBackdrop(LocalBarBlurEnabled.current)
+    var showResetDialog by remember { mutableStateOf(false) }
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        topBar = {
+            TopAppBar(
+                title = tr("自定义选项", "Customization"),
+                modifier = barBlurModifier(
+                    backdrop = topBackdrop,
+                    dark = darkUi,
+                    target = BarBlurTarget.TopBar
+                ),
+                color = if (topBackdrop != null) {
+                    Color.Transparent
+                } else {
+                    MiuixTheme.colorScheme.surface
+                },
+                scrollBehavior = scrollBehavior,
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = MiuixIcons.Back,
+                            contentDescription = tr("返回", "Back"),
+                            tint = MiuixTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            )
+        },
+        contentWindowInsets = WindowInsets(0, 0, 0, 0)
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .barBackdropSource(topBackdrop)
+                .overScrollVertical()
+                .nestedScroll(scrollBehavior.nestedScrollConnection)
+                .navigationBarsPadding(),
+            contentPadding = innerPadding,
+            overscrollEffect = null
+        ) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    SmallTitle(
+                        text = tr("曲线图表", "1-minute chart"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        WindowDropdownPreference(
+                            title = tr("1 分钟曲线内容", "1-minute curve metric"),
+                            summary = chartMetricLabel(controller.chartMetric, english),
+                            items = ChartMetric.entries.map { chartMetricLabel(it, english) },
+                            selectedIndex = ChartMetric.entries.indexOf(controller.chartMetric),
+                            onSelectedIndexChange = { index ->
+                                controller.updateChartMetric(ChartMetric.entries[index])
+                            },
+                            enabled = canEdit
+                        )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    SmallTitle(
+                        text = tr("性能数据", "Performance metrics"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                    val selectedMetricNames = SidebarMetric.entries
+                        .filter { it in controller.visibleMetrics }
+                        .map { metricShortLabel(it, english) }
+                    val metricsSummary = when {
+                        controller.detailedCoreUsage -> tr("详细核心利用率", "Detailed CPU core usage")
+                        selectedMetricNames.isEmpty() -> tr("已隐藏全部指标", "All metrics hidden")
+                        else -> selectedMetricNames.joinToString(if (english) ", " else "、")
+                    }
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        ArrowPreference(
+                            title = tr("显示数据", "Display metrics"),
+                            summary = metricsSummary,
+                            onClick = onOpenMetricsSettings,
+                            enabled = canEdit
+                        )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    SmallTitle(
+                        text = tr("背景自定义", "Background"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        SwitchPreference(
+                            checked = controller.backgroundEnabled,
+                            onCheckedChange = { controller.updateBackgroundEnabled(it) },
+                            title = tr("启用自定义背景", "Enable custom background"),
+                            summary = tr(
+                                "显示在侧边栏内容后方，可调不透明度",
+                                "Shown behind sidebar content; opacity is adjustable"
+                            ),
+                            enabled = canEdit
+                        )
+                    }
+                    if (controller.backgroundEnabled) {
+                        Spacer(Modifier.height(12.dp))
+                        Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                            ArrowPreference(
+                                title = tr("自定义背景设置", "Custom background settings"),
+                                summary = tr(
+                                    "效果预览、不透明度、竖屏/横屏图片",
+                                    "Preview, opacity, portrait and landscape images"
+                                ),
+                                startAction = {
+                                    Icon(
+                                        imageVector = MiuixIcons.Photos,
+                                        contentDescription = null,
+                                        tint = MiuixTheme.colorScheme.onSurface,
+                                        modifier = Modifier
+                                            .padding(end = 6.dp)
+                                            .size(24.dp)
+                                    )
+                                },
+                                onClick = onOpenBackgroundSettings,
+                                enabled = canEdit
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    SmallTitle(
+                        text = tr("重置", "Reset"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                    val canResetCustomization = canEdit && (
+                        controller.chartMetric != ChartMetric.DEFAULT ||
+                            controller.detailedCoreUsage ||
+                            controller.visibleMetrics != SidebarMetric.DEFAULT_ENABLED ||
+                            controller.backgroundEnabled ||
+                            controller.hasPortrait ||
+                            controller.hasLandscape ||
+                            kotlin.math.abs(
+                                controller.backgroundOpacity - ThemePrefs.DEFAULT_BACKGROUND_OPACITY
+                            ) > 0.005f
+                        )
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        ArrowPreference(
+                            title = tr("恢复默认设置", "Reset to default settings"),
+                            summary = tr(
+                                "恢复默认曲线图表、显示指标，并关闭和清除自定义背景",
+                                "Restore default curve chart and metrics, and disable/clear custom backgrounds"
+                            ),
+                            startAction = {
+                                Icon(
+                                    imageVector = MiuixIcons.Reset,
+                                    contentDescription = null,
+                                    tint = if (canResetCustomization) {
+                                        MiuixTheme.colorScheme.onSurface
+                                    } else {
+                                        MiuixTheme.colorScheme.disabledOnSecondaryVariant
+                                    },
+                                    modifier = Modifier
+                                        .padding(end = 6.dp)
+                                        .size(22.dp)
+                                )
+                            },
+                            onClick = { showResetDialog = true },
+                            enabled = canResetCustomization
+                        )
+                    }
+                    Spacer(Modifier.height(24.dp))
+                }
+            }
+        }
+    }
+
+    WindowDialog(
+        show = showResetDialog,
+        title = tr("恢复默认设置", "Reset to default settings"),
+        summary = tr(
+            "恢复默认配置将清除所有更改，确定继续吗？",
+            "Restoring default settings will clear all changes. Continue?"
+        ),
+        onDismissRequest = { showResetDialog = false }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = { showResetDialog = false },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors()
+            ) {
+                Text(tr("取消", "Cancel"))
+            }
+            Button(
+                onClick = {
+                    showResetDialog = false
+                    scope.launch { controller.resetCustomizationSettings() }
+                },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColorsPrimary()
+            ) {
+                Text(tr("恢复默认", "Reset"))
+            }
+        }
+    }
+}
+
+private fun chartMetricLabel(metric: ChartMetric, english: Boolean): String = when (metric) {
+    ChartMetric.FPS -> if (english) "Frame rate (FPS)" else "帧率（FPS）"
+    ChartMetric.SOC_TEMP -> if (english) "SoC temperature (°C)" else "SoC 温度（°C）"
+    ChartMetric.BATTERY_TEMP -> if (english) "Battery temperature (°C)" else "电池温度（°C）"
+    ChartMetric.CHARGE_POWER -> if (english) "Charge / discharge power (W)" else "充放电功率（W）"
+    ChartMetric.FAN_RPM -> if (english) "Fan speed (RPM)" else "风扇转速（RPM）"
+    ChartMetric.PING -> if (english) "Network latency (ms)" else "网络延迟（ms）"
+}
+
+private fun metricShortLabel(metric: SidebarMetric, english: Boolean): String = when (metric) {
+    SidebarMetric.CPU -> "CPU"
+    SidebarMetric.MEMORY -> if (english) "RAM" else "内存"
+    SidebarMetric.GPU -> "GPU"
+    SidebarMetric.FAN -> if (english) "Fan" else "风扇"
+    SidebarMetric.SOC_TEMP -> if (english) "SoC Temp" else "SoC 温度"
+    SidebarMetric.BATTERY_TEMP -> if (english) "Battery Temp" else "电池温度"
+    SidebarMetric.CHARGE_POWER -> if (english) "Charge Power" else "充电功率"
+}
+
+@Composable
+private fun MetricsSettingsPage(
+    controller: AppController,
+    cardColors: top.yukonga.miuix.kmp.basic.CardColors,
+    onBack: () -> Unit
+) {
+    val canEdit = controller.service != null
+    val scrollBehavior = MiuixScrollBehavior()
+    val darkUi = LocalPerfDark.current
+    val topBackdrop = rememberBarBackdrop(LocalBarBlurEnabled.current)
+    var showResetDialog by remember { mutableStateOf(false) }
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        topBar = {
+            TopAppBar(
+                title = tr("显示数据", "Display metrics"),
+                modifier = barBlurModifier(
+                    backdrop = topBackdrop,
+                    dark = darkUi,
+                    target = BarBlurTarget.TopBar
+                ),
+                color = if (topBackdrop != null) {
+                    Color.Transparent
+                } else {
+                    MiuixTheme.colorScheme.surface
+                },
+                scrollBehavior = scrollBehavior,
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = MiuixIcons.Back,
+                            contentDescription = tr("返回", "Back"),
+                            tint = MiuixTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            )
+        },
+        contentWindowInsets = WindowInsets(0, 0, 0, 0)
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .barBackdropSource(topBackdrop)
+                .overScrollVertical()
+                .nestedScroll(scrollBehavior.nestedScrollConnection)
+                .navigationBarsPadding(),
+            contentPadding = innerPadding,
+            overscrollEffect = null
+        ) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    val normalMetricsEditable = canEdit && !controller.detailedCoreUsage
+
+                    SmallTitle(
+                        text = tr("核心监控模式", "Core monitor mode"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        SwitchPreference(
+                            checked = controller.detailedCoreUsage,
+                            onCheckedChange = { controller.updateDetailedCoreUsage(it) },
+                            title = tr("显示详细核心利用率", "Detailed CPU core usage"),
+                            summary = tr(
+                                "开启后仅显示各 CPU 核心实时利用率（%），其余指标开关将不可调整",
+                                "Shows only per-core CPU utilization (%) and disables all other metric toggles"
+                            ),
+                            enabled = canEdit
+                        )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    SmallTitle(
+                        text = tr("侧边栏指标", "Sidebar metrics"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        SwitchPreference(
+                            checked = SidebarMetric.CPU in controller.visibleMetrics,
+                            onCheckedChange = { controller.updateMetricEnabled(SidebarMetric.CPU, it) },
+                            title = tr("CPU 占用率", "CPU usage"),
+                            summary = tr("显示实时 CPU 利用率（%）", "Real-time CPU utilization (%)"),
+                            enabled = normalMetricsEditable
+                        )
+                        SwitchPreference(
+                            checked = SidebarMetric.MEMORY in controller.visibleMetrics,
+                            onCheckedChange = { controller.updateMetricEnabled(SidebarMetric.MEMORY, it) },
+                            title = tr("内存占用率", "Memory usage"),
+                            summary = tr("显示实时内存占用率（%）", "Real-time memory usage (%)"),
+                            enabled = normalMetricsEditable
+                        )
+                        SwitchPreference(
+                            checked = SidebarMetric.GPU in controller.visibleMetrics,
+                            onCheckedChange = { controller.updateMetricEnabled(SidebarMetric.GPU, it) },
+                            title = tr("GPU 占用率", "GPU usage"),
+                            summary = tr("显示实时 GPU 利用率（%）", "Real-time GPU utilization (%)"),
+                            enabled = normalMetricsEditable
+                        )
+                        SwitchPreference(
+                            checked = SidebarMetric.FAN in controller.visibleMetrics,
+                            onCheckedChange = { controller.updateMetricEnabled(SidebarMetric.FAN, it) },
+                            title = tr("风扇转速", "Fan speed"),
+                            summary = tr(
+                                "显示实时转速（RPM），无风扇机型或关闭时显示无数据",
+                                "Real-time speed (RPM); shows No Data when off or unsupported"
+                            ),
+                            enabled = normalMetricsEditable
+                        )
+                        SwitchPreference(
+                            checked = SidebarMetric.SOC_TEMP in controller.visibleMetrics,
+                            onCheckedChange = { controller.updateMetricEnabled(SidebarMetric.SOC_TEMP, it) },
+                            title = tr("SoC 温度", "SoC temperature"),
+                            summary = tr("显示芯片热区峰值温度（°C）", "Real-time peak SoC temperature (°C)"),
+                            enabled = normalMetricsEditable
+                        )
+                        SwitchPreference(
+                            checked = SidebarMetric.BATTERY_TEMP in controller.visibleMetrics,
+                            onCheckedChange = { controller.updateMetricEnabled(SidebarMetric.BATTERY_TEMP, it) },
+                            title = tr("电池温度", "Battery temperature"),
+                            summary = tr("显示系统电池温度（°C）", "Real-time battery temperature (°C)"),
+                            enabled = normalMetricsEditable
+                        )
+                        SwitchPreference(
+                            checked = SidebarMetric.CHARGE_POWER in controller.visibleMetrics,
+                            onCheckedChange = { controller.updateMetricEnabled(SidebarMetric.CHARGE_POWER, it) },
+                            title = tr("充电功率", "Charging power"),
+                            summary = tr(
+                                "显示充电实时功率（W），未充电显示无数据",
+                                "Real-time charging power (W); shows No Data when unplugged"
+                            ),
+                            enabled = normalMetricsEditable
+                        )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    val canReset = canEdit && (
+                        controller.detailedCoreUsage ||
+                            controller.visibleMetrics != SidebarMetric.DEFAULT_ENABLED
+                        )
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        ArrowPreference(
+                            title = tr("恢复默认显示项", "Reset to default metrics"),
+                            summary = tr(
+                                "关闭详细核心利用率，并恢复默认指标（CPU、内存、GPU、风扇）",
+                                "Disable detailed core usage and restore default metrics (CPU, RAM, GPU, Fan)"
+                            ),
+                            startAction = {
+                                Icon(
+                                    imageVector = MiuixIcons.Reset,
+                                    contentDescription = null,
+                                    tint = if (canReset) {
+                                        MiuixTheme.colorScheme.onSurface
+                                    } else {
+                                        MiuixTheme.colorScheme.disabledOnSecondaryVariant
+                                    },
+                                    modifier = Modifier
+                                        .padding(end = 6.dp)
+                                        .size(22.dp)
+                                )
+                            },
+                            onClick = { showResetDialog = true },
+                            enabled = canReset
+                        )
+                    }
+                    Spacer(Modifier.height(24.dp))
+                }
+            }
+        }
+    }
+
+    WindowDialog(
+        show = showResetDialog,
+        title = tr("恢复默认显示项？", "Reset to default metrics?"),
+        summary = tr(
+            "将关闭详细核心利用率，并将侧边栏指标恢复为 CPU、内存、GPU、风扇。",
+            "This will disable detailed CPU core usage and restore CPU, RAM, GPU, and Fan."
+        ),
+        onDismissRequest = { showResetDialog = false }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = { showResetDialog = false },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors()
+            ) {
+                Text(tr("取消", "Cancel"))
+            }
+            Button(
+                onClick = {
+                    showResetDialog = false
+                    controller.resetMetricSettings()
+                },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColorsPrimary()
+            ) {
+                Text(tr("恢复默认", "Reset"))
+            }
+        }
+    }
+}
+
 @Composable
 private fun BackgroundSettingsPage(
     controller: AppController,
@@ -1169,10 +1950,11 @@ private fun BackgroundSettingsPage(
     onPickPortrait: () -> Unit,
     onPickLandscape: () -> Unit
 ) {
-    BackHandler(onBack = onBack)
     val scope = rememberCoroutineScope()
     val canEdit = controller.service != null
     val scrollBehavior = MiuixScrollBehavior()
+    val darkUi = LocalPerfDark.current
+    val topBackdrop = rememberBarBackdrop(LocalBarBlurEnabled.current)
     val configuration = LocalConfiguration.current
     var previewLandscape by remember {
         mutableStateOf(
@@ -1191,6 +1973,16 @@ private fun BackgroundSettingsPage(
         topBar = {
             TopAppBar(
                 title = tr("自定义背景", "Custom background"),
+                modifier = barBlurModifier(
+                    backdrop = topBackdrop,
+                    dark = darkUi,
+                    target = BarBlurTarget.TopBar
+                ),
+                color = if (topBackdrop != null) {
+                    Color.Transparent
+                } else {
+                    MiuixTheme.colorScheme.surface
+                },
                 scrollBehavior = scrollBehavior,
                 navigationIcon = {
                     IconButton(onClick = onBack) {
@@ -1208,6 +2000,7 @@ private fun BackgroundSettingsPage(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
+                .barBackdropSource(topBackdrop)
                 .overScrollVertical()
                 .nestedScroll(scrollBehavior.nestedScrollConnection)
                 .navigationBarsPadding(),
@@ -2556,10 +3349,11 @@ private fun LicensePage(
     cardColors: top.yukonga.miuix.kmp.basic.CardColors,
     onBack: () -> Unit
 ) {
-    BackHandler(onBack = onBack)
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
     val scrollBehavior = MiuixScrollBehavior()
+    val darkUi = LocalPerfDark.current
+    val topBackdrop = rememberBarBackdrop(LocalBarBlurEnabled.current)
     val copyrightYear = remember { java.time.Year.now().value }
     val apacheLicense = remember {
         runCatching {
@@ -2574,6 +3368,16 @@ private fun LicensePage(
         topBar = {
             TopAppBar(
                 title = tr("开源许可", "Open-source licenses"),
+                modifier = barBlurModifier(
+                    backdrop = topBackdrop,
+                    dark = darkUi,
+                    target = BarBlurTarget.TopBar
+                ),
+                color = if (topBackdrop != null) {
+                    Color.Transparent
+                } else {
+                    MiuixTheme.colorScheme.surface
+                },
                 scrollBehavior = scrollBehavior,
                 navigationIcon = {
                     IconButton(onClick = onBack) {
@@ -2591,6 +3395,7 @@ private fun LicensePage(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
+                .barBackdropSource(topBackdrop)
                 .overScrollVertical()
                 .nestedScroll(scrollBehavior.nestedScrollConnection)
                 .navigationBarsPadding(),
@@ -2991,9 +3796,8 @@ private fun AboutPage(
                 )
                 Text(
                     text = tr(
-                        "为原版的游戏侧边栏卡片增加帧率卡片与1分钟曲线、GPU 占用率、风扇 RPM、模式配色与可调背景图等功能。",
-                        "Adds a frame-rate card with a 1-minute graph, GPU usage, fan RPM, " +
-                            "mode tint colors, and adjustable background images to the original game sidebar cards."
+                        "为原版游戏侧边栏增加自定义 1 分钟曲线、自由勾选性能指标（含详细核心利用率、SoC/电池温度与充电功率）、直驱供电快捷开关与可调背景图等功能。",
+                        "Enhances the stock game sidebar with a customizable 1-minute curve, selectable performance metrics (including per-core CPU usage, SoC/battery temperatures, and charging power), a bypass-charging quick toggle, and adjustable background images."
                     ),
                     fontSize = 14.sp,
                     lineHeight = 20.sp,

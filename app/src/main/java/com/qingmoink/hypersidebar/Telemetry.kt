@@ -1,12 +1,22 @@
 package com.qingmoink.hypersidebar
 
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
 import android.os.SystemClock
+import android.util.Log
 import java.io.File
+import java.lang.reflect.Method
 import java.math.BigInteger
+import java.net.InetSocketAddress
+import java.net.Socket
+import kotlin.math.abs
 
 internal data class FanState(
     val rpm: Int?,
-    val targetLevel: Int?
+    val targetLevel: Int?,
+    val source: String? = null
 )
 
 internal data class GpuState(
@@ -14,11 +24,23 @@ internal data class GpuState(
     val source: String
 )
 
+internal data class BatteryTelemetry(
+    val tempCelsius: Double?,
+    val chargePowerWatts: Double?,
+    val signedPowerWatts: Double? = null
+)
+
+internal data class CpuCoreUsage(
+    val coreIndex: Int,
+    val percent: Double?
+)
+
 /**
  * Data sources verified during the HyperGameTools reverse engineering:
  *
  * GPU: /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage (or gpubusy busy/total)
  * Fan: miui.util.IMiCharge.getInstance().getMiChargePath("fan_real_speed")
+ *      with one-time sysfs fallback discovery and permanent no-op on fanless devices.
  */
 internal object Telemetry {
     private const val KGSL = "/sys/class/kgsl/kgsl-3d0/"
@@ -26,17 +48,72 @@ internal object Telemetry {
     // readings below this threshold as "fan off" so they show 无数据 instead of
     // a misleading tiny speed.
     private const val FAN_MIN_RUNNING_RPM = 100
+    private const val FAN_MAX_SANE_RPM = 50_000
+    private const val FAN_LEVEL_MIN = 0
+    private const val FAN_LEVEL_MAX = 4
+    private const val FAN_PROBE_MAX_ATTEMPTS = 3
+    private const val FAN_PROBE_RETRY_DELAY_MS = 2_000L
     private val percentRegex = Regex("""[0-9]{1,3}(?:\.[0-9]{1,3})?\s*%?""")
     private val intervalRegex = Regex("""([0-9]{1,20})\s+([0-9]{1,20})""")
     private val numberRegex = Regex("""-?[0-9]+(?:\.[0-9]+)?""")
+    private val devfreqLoadRegex = Regex("""^\s*([0-9]{1,3}(?:\.[0-9]{1,3})?)""")
+
+    private sealed class FanSource {
+        data class ImiCharge(val instance: Any, val getPathMethod: Method) : FanSource()
+        data class Sysfs(val rpmFile: File, val levelFile: File?) : FanSource()
+        data object None : FanSource()
+    }
+
+    private data class GpuNode(
+        val path: String,
+        val interval: Boolean = false,
+        val devfreq: Boolean = false
+    )
 
     @Volatile
-    private var imiChargeInstance: Any? = null
+    private var fanSource: FanSource? = null
 
     @Volatile
-    private var imiChargeFailedAt: Long = 0L
+    private var fanProbeAttempts: Int = 0
 
-    private data class GpuNode(val path: String, val interval: Boolean = false)
+    @Volatile
+    private var fanLastProbeAt: Long = 0L
+
+    @Volatile
+    private var imiAltSpeedUnsupported: Boolean = false
+
+    @Volatile
+    private var imiFallbackSysfsProbed: Boolean = false
+
+    @Volatile
+    private var imiFallbackSysfs: FanSource.Sysfs? = null
+
+    @Volatile
+    private var loggedZeroRpmWhileActive: Boolean = false
+
+    @Volatile
+    private var cachedGpuNode: GpuNode? = null
+
+    @Volatile
+    private var gpuSysfsUnavailable: Boolean = false
+
+    @Volatile
+    private var socThermalFiles: List<File>? = null
+
+    @Volatile
+    private var batteryThermalFile: File? = null
+
+    @Volatile
+    private var batteryThermalProbed: Boolean = false
+
+    @Volatile
+    private var cachedCoreCount: Int = 0
+
+    private data class CoreStatSample(val total: Long, val idle: Long)
+    private val coreStatLock = Any()
+    private var prevCoreStats: Map<Int, CoreStatSample> = emptyMap()
+    private var prevCoreStatsAt: Long = 0L
+    private val coreStatLineRegex = Regex("""^cpu(\d+)\s+(.+)$""")
 
     private val gpuNodes = listOf(
         GpuNode(KGSL + "gpu_busy_percentage"),
@@ -57,32 +134,130 @@ internal object Telemetry {
         GpuNode("/sys/kernel/gpu/gpu_busy", interval = true)
     )
 
+    private val fanRpmNodes = listOf(
+        "/sys/devices/platform/soc/soc:xiaomi_fan/real_speed",
+        "/sys/devices/platform/odm/odm:xiaomi_fan/real_speed",
+        "/sys/devices/platform/soc/soc:xiaomi_fan/fan_speed",
+        "/sys/devices/platform/odm/odm:xiaomi_fan/fan_speed",
+        "/sys/class/xm_power/hw_monitor/pwm_fan/real_speed",
+        "/sys/class/xm_power/hw_monitor/pwm_fan/fan_real_speed",
+        "/sys/class/xm_power/hw_monitor/pwm_fan/fan_speed",
+        "/sys/class/xm_power/hw_monitor/pwm_fan/speed",
+        "/sys/class/qcom-battery/fan_real_speed",
+        "/sys/class/qcom-battery/fan_speed",
+        "/sys/class/qcom-battery/fan_rpm",
+        "/sys/class/xm_fan/fan_real_speed",
+        "/sys/class/xm_fan/fan_speed",
+        "/sys/class/xm_fan/rpm",
+        "/sys/class/mi_fan/fan_real_speed",
+        "/sys/class/mi_fan/fan_speed",
+        "/sys/class/mi_fan/rpm",
+        "/sys/class/fan/fan_real_speed",
+        "/sys/class/fan/fan_speed",
+        "/sys/class/fan/fan_rpm",
+        "/sys/class/fan/rpm",
+        "/sys/class/fan/fan_speed_count",
+        "/sys/class/fan/cur_speed",
+        "/sys/class/power_supply/battery/fan_real_speed",
+        "/sys/class/power_supply/battery/fan_speed",
+        "/sys/class/mi_thermal/fan_real_speed",
+        "/sys/class/thermal/thermal_message/fan_real_speed",
+        "/sys/class/thermal/thermal_message/fan_speed",
+        "/sys/kernel/fan/fan_real_speed",
+        "/sys/kernel/fan/fan_speed",
+        "/sys/kernel/fan/fan_speed_count",
+        "/sys/kernel/fan/rpm"
+    )
+
+    private val fanLevelNodes = listOf(
+        "/sys/devices/platform/soc/soc:xiaomi_fan/target_level",
+        "/sys/devices/platform/odm/odm:xiaomi_fan/target_level",
+        "/sys/class/xm_power/hw_monitor/pwm_fan/target_level",
+        "/sys/class/xm_power/hw_monitor/pwm_fan/fan_level",
+        "/sys/class/qcom-battery/target_level",
+        "/sys/class/xm_fan/target_level",
+        "/sys/class/mi_fan/target_level",
+        "/sys/class/fan/target_level",
+        "/sys/class/fan/fan_level",
+        "/sys/class/fan/fan_speed_level",
+        "/sys/class/power_supply/battery/target_level",
+        "/sys/class/thermal/thermal_message/target_level",
+        "/sys/kernel/fan/target_level",
+        "/sys/kernel/fan/fan_speed_level"
+    )
+
+    private val fanRpmFileNames = listOf(
+        "fan_real_speed",
+        "real_speed",
+        "fan_speed",
+        "fan_speed_count",
+        "fan_rpm",
+        "rpm",
+        "cur_speed",
+        "speed",
+        "fan1_input",
+        "fan_input"
+    )
+
+    private val fanLevelFileNames = listOf(
+        "target_level",
+        "fan_level",
+        "fan_speed_level",
+        "level",
+        "cur_state"
+    )
+
     /**
      * Some Qualcomm kernels expose gpu_busy_percentage but leave it at 0 while
-     * gpubusy (busy/total) still moves, and vice versa. Read every known node
-     * and prefer a valid non-zero value over a zero from the first node.
+     * gpubusy (busy/total) still moves, and vice versa. Once a node reports a
+     * non-zero value, cache it so subsequent polls only read that single file.
      */
     fun readGpuSample(): GpuState? {
+        if (gpuSysfsUnavailable) return null
+
+        cachedGpuNode?.let { cached ->
+            readGpuNode(cached)?.let { return it }
+            cachedGpuNode = null
+        }
+
         var zeroSample: GpuState? = null
         for (node in gpuNodes) {
-            val raw = runCatching { File(node.path).readText() }.getOrNull() ?: continue
-            val value: Double? = if (node.interval) parseInterval(raw) else parsePercent(raw)
-            if (value == null) continue
-            val sample = GpuState(value, node.path)
-            if (value > 0.0) return sample
+            val sample = readGpuNode(node) ?: continue
+            if (sample.percent > 0.0) {
+                cachedGpuNode = node
+                return sample
+            }
             if (zeroSample == null) zeroSample = sample
         }
-        readDevfreqGpuLoad()?.let { sample ->
-            if (sample.percent > 0.0) return sample
+        readDevfreqGpuLoad()?.let { (node, sample) ->
+            if (sample.percent > 0.0) {
+                cachedGpuNode = node
+                return sample
+            }
             if (zeroSample == null) zeroSample = sample
         }
         for (node in intervalNodes) {
-            val raw = runCatching { File(node.path).readText() }.getOrNull() ?: continue
-            val sample = parseInterval(raw)?.let { GpuState(it, node.path) } ?: continue
-            if (sample.percent > 0.0) return sample
+            val sample = readGpuNode(node) ?: continue
+            if (sample.percent > 0.0) {
+                cachedGpuNode = node
+                return sample
+            }
             if (zeroSample == null) zeroSample = sample
         }
+        if (zeroSample == null) {
+            gpuSysfsUnavailable = true
+        }
         return zeroSample
+    }
+
+    private fun readGpuNode(node: GpuNode): GpuState? {
+        val raw = readFileTextIfExists(File(node.path)) ?: return null
+        val value = when {
+            node.interval -> parseInterval(raw)
+            node.devfreq -> parseDevfreqLoad(raw)
+            else -> parsePercent(raw)
+        } ?: return null
+        return GpuState(value, node.path)
     }
 
     /**
@@ -91,8 +266,8 @@ internal object Telemetry {
      * names clearly identify a GPU are inspected so CPU/memory devfreq nodes
      * are never used.
      */
-    private fun readDevfreqGpuLoad(): GpuState? {
-        var zero: GpuState? = null
+    private fun readDevfreqGpuLoad(): Pair<GpuNode, GpuState>? {
+        var zero: Pair<GpuNode, GpuState>? = null
         val dirs = runCatching { File("/sys/class/devfreq").listFiles() }.getOrNull() ?: return null
         for (dir in dirs) {
             val name = dir.name.lowercase()
@@ -100,11 +275,12 @@ internal object Telemetry {
                     name.contains("adreno") || name.contains("mali") || name.contains("3d0"))
             ) continue
             for (file in listOf("load", "utilization", "utilisation")) {
-                val raw = runCatching { File(dir, file).readText() }.getOrNull() ?: continue
-                val value = parseDevfreqLoad(raw) ?: continue
-                val sample = GpuState(value, dir.path + "/" + file)
-                if (value > 0.0) return sample
-                if (zero == null) zero = sample
+                val path = dir.path + "/" + file
+                val node = GpuNode(path, devfreq = true)
+                val sample = readGpuNode(node) ?: continue
+                val pair = node to sample
+                if (sample.percent > 0.0) return pair
+                if (zero == null) zero = pair
             }
         }
         return zero
@@ -113,7 +289,7 @@ internal object Telemetry {
     private fun parseDevfreqLoad(raw: String): Double? {
         parsePercent(raw)?.let { return it }
         // e.g. "42@533000000Hz" or "42 ticks"
-        val match = Regex("""^\s*([0-9]{1,3}(?:\.[0-9]{1,3})?)""").find(raw) ?: return null
+        val match = devfreqLoadRegex.find(raw) ?: return null
         val value = match.groupValues[1].toDoubleOrNull() ?: return null
         return value.takeIf { it in 0.0..100.0 }
     }
@@ -138,21 +314,309 @@ internal object Telemetry {
     }
 
     /**
-     * Returns null when the fan is off (RPM below 100) or the interface is
-     * unavailable. target_level is the 0..4 speed level used for the bar.
+     * Reads fan telemetry from the locked hardware source.
+     *
+     * The source is probed once per process:
+     * 1. Xiaomi's IMiCharge service (cached reflection Method);
+     * 2. Sysfs fan/hwmon/cooling_device nodes (one-time fallback discovery);
+     * 3. Permanently disabled (FanSource.None) on devices without fan hardware,
+     *    incurring zero IPC, reflection, or file I/O on subsequent polls.
      */
     fun readFan(): FanState? {
-        val charge = imiCharge() ?: return null
-        val speedRaw = readMiChargePath(charge, "fan_real_speed")
-        val levelRaw = readMiChargePath(charge, "target_level")
-        val rpm = parseFirstNumber(speedRaw)?.toInt()
-        val level = parseFirstNumber(levelRaw)?.toInt()
-
-        return if (rpm != null && rpm >= FAN_MIN_RUNNING_RPM) {
-            FanState(rpm, level)
-        } else {
-            null
+        return when (val source = resolveFanSource()) {
+            null, FanSource.None -> null
+            is FanSource.ImiCharge -> readFanFromImiChargeWithFallback(source)
+            is FanSource.Sysfs -> {
+                val rpm = parseRunningFanRpm(readFileTextIfExists(source.rpmFile)) ?: return null
+                val level = source.levelFile?.let { parseFanLevel(readFileTextIfExists(it)) }
+                FanState(rpm = rpm, targetLevel = level, source = source.rpmFile.path)
+            }
         }
+    }
+
+    private fun readFanFromImiChargeWithFallback(source: FanSource.ImiCharge): FanState? {
+        val speedRaw = invokeMiChargePath(source, "fan_real_speed")
+        parseRunningFanRpm(speedRaw)?.let { rpm ->
+            val level = parseFanLevel(invokeMiChargePath(source, "target_level"))
+            return FanState(rpm = rpm, targetLevel = level, source = "IMiCharge:fan_real_speed")
+        }
+
+        // Some Xiaomi kernels/HALs report 0 on pwm_fan/real_speed while another key
+        // ("fan_speed") or platform sysfs node (e.g. soc:xiaomi_fan/real_speed) has
+        // the live tachometer value. Probe those fallbacks lazily with zero churn.
+        var altRaw: String? = null
+        if (!imiAltSpeedUnsupported) {
+            altRaw = invokeMiChargePath(source, "fan_speed")
+            parseRunningFanRpm(altRaw)?.let { rpm ->
+                val level = parseFanLevel(invokeMiChargePath(source, "target_level"))
+                return FanState(rpm = rpm, targetLevel = level, source = "IMiCharge:fan_speed")
+            }
+            if (parseNonNegativeFanRpm(altRaw) == null) {
+                imiAltSpeedUnsupported = true
+            }
+        }
+
+        val sysfsFallback = resolveImiSysfsFallback()
+        var sysfsRaw: String? = null
+        if (sysfsFallback != null) {
+            sysfsRaw = readFileTextIfExists(sysfsFallback.rpmFile)
+            parseRunningFanRpm(sysfsRaw)?.let { rpm ->
+                val level = sysfsFallback.levelFile?.let { parseFanLevel(readFileTextIfExists(it)) }
+                    ?: parseFanLevel(invokeMiChargePath(source, "target_level"))
+                return FanState(rpm = rpm, targetLevel = level, source = sysfsFallback.rpmFile.path)
+            }
+        }
+
+        if (!loggedZeroRpmWhileActive) {
+            val level = parseFanLevel(invokeMiChargePath(source, "target_level"))
+            if (level != null && level > 0) {
+                loggedZeroRpmWhileActive = true
+                Log.i(
+                    ThemeEntry.TAG,
+                    "Fan RPM=0 while target_level=$level: fan_real_speed='${speedRaw?.trim()}' " +
+                        "fan_speed='${altRaw?.trim()}' sysfs=${sysfsFallback?.rpmFile?.path ?: "none"} " +
+                        "sysfsVal='${sysfsRaw?.trim()}'"
+                )
+            }
+        }
+        return null
+    }
+
+    private fun resolveImiSysfsFallback(): FanSource.Sysfs? {
+        if (imiFallbackSysfsProbed) return imiFallbackSysfs
+        synchronized(this) {
+            if (imiFallbackSysfsProbed) return imiFallbackSysfs
+            imiFallbackSysfsProbed = true
+            imiFallbackSysfs = probeSysfsFanSource()
+            return imiFallbackSysfs
+        }
+    }
+
+    private fun resolveFanSource(): FanSource? {
+        fanSource?.let { return it }
+        val now = SystemClock.elapsedRealtime()
+        if (fanProbeAttempts > 0 && now - fanLastProbeAt < FAN_PROBE_RETRY_DELAY_MS) {
+            return null
+        }
+
+        synchronized(this) {
+            fanSource?.let { return it }
+            val lockedNow = SystemClock.elapsedRealtime()
+            if (fanProbeAttempts > 0 && lockedNow - fanLastProbeAt < FAN_PROBE_RETRY_DELAY_MS) {
+                return null
+            }
+
+            fanProbeAttempts += 1
+            fanLastProbeAt = lockedNow
+
+            val (imiSource, imiClassMissing) = probeImiChargeFanSource()
+            if (imiSource != null) {
+                fanSource = imiSource
+                return imiSource
+            }
+
+            // On non-Xiaomi ROMs where IMiCharge doesn't exist, or after the
+            // brief cold-start retry budget is exhausted, run a single sysfs
+            // discovery pass and then lock the final result (Sysfs or None).
+            if (imiClassMissing || fanProbeAttempts >= FAN_PROBE_MAX_ATTEMPTS) {
+                val resolved = probeSysfsFanSource() ?: FanSource.None.also {
+                    Log.i(ThemeEntry.TAG, "No fan hardware/source detected; fan telemetry polling disabled")
+                }
+                fanSource = resolved
+                return resolved
+            }
+
+            return null
+        }
+    }
+
+    private fun probeImiChargeFanSource(): Pair<FanSource.ImiCharge?, Boolean> {
+        val candidate = try {
+            val type = Class.forName("miui.util.IMiCharge")
+            val getInstance = type.methods.firstOrNull {
+                it.name == "getInstance" && it.parameterCount == 0
+            } ?: run {
+                Log.w(ThemeEntry.TAG, "IMiCharge.getInstance() not found; probing sysfs once")
+                return null to true
+            }
+            val instance = getInstance.invoke(null) ?: run {
+                Log.w(ThemeEntry.TAG, "IMiCharge.getInstance() returned null (attempt=$fanProbeAttempts)")
+                return null to false
+            }
+            val getPathMethod = instance.javaClass.getMethod("getMiChargePath", String::class.java)
+            FanSource.ImiCharge(instance, getPathMethod)
+        } catch (t: ClassNotFoundException) {
+            Log.i(ThemeEntry.TAG, "IMiCharge class absent; probing sysfs once")
+            return null to true
+        } catch (t: NoSuchMethodException) {
+            Log.w(ThemeEntry.TAG, "IMiCharge.getMiChargePath missing; probing sysfs once")
+            return null to true
+        } catch (t: Throwable) {
+            Log.w(
+                ThemeEntry.TAG,
+                "IMiCharge probe failed (${t.javaClass.simpleName}: ${t.message}, attempt=$fanProbeAttempts)"
+            )
+            return null to false
+        }
+
+        val speedRaw = invokeMiChargePath(candidate, "fan_real_speed")
+        if (parseNonNegativeFanRpm(speedRaw) != null) {
+            Log.i(ThemeEntry.TAG, "Fan source locked: IMiCharge (probe=${speedRaw?.trim()})")
+            return candidate to false
+        }
+
+        val altRaw = invokeMiChargePath(candidate, "fan_speed")
+        if (parseNonNegativeFanRpm(altRaw) != null) {
+            Log.i(ThemeEntry.TAG, "Fan source locked: IMiCharge:fan_speed (probe=${altRaw?.trim()})")
+            return candidate to false
+        }
+
+        Log.i(
+            ThemeEntry.TAG,
+            "IMiCharge fan_real_speed/fan_speed empty/unsupported (probe=${speedRaw?.trim()}, attempt=$fanProbeAttempts)"
+        )
+        return null to false
+    }
+
+    private fun probeSysfsFanSource(): FanSource.Sysfs? {
+        var firstReadableNode: File? = null
+
+        for (path in fanRpmNodes) {
+            val file = File(path)
+            val rpm = parseNonNegativeFanRpm(readFileTextIfExists(file)) ?: continue
+            if (rpm >= FAN_MIN_RUNNING_RPM) {
+                return lockSysfsFanSource(file, rpm)
+            }
+            if (firstReadableNode == null) {
+                firstReadableNode = file
+            }
+        }
+
+        for (file in scanFanSysfsRpmFiles()) {
+            val rpm = parseNonNegativeFanRpm(readFileTextIfExists(file)) ?: continue
+            if (rpm >= FAN_MIN_RUNNING_RPM) {
+                return lockSysfsFanSource(file, rpm)
+            }
+            if (firstReadableNode == null) {
+                firstReadableNode = file
+            }
+        }
+
+        return firstReadableNode?.let { lockSysfsFanSource(it, 0) }
+    }
+
+    private fun lockSysfsFanSource(rpmFile: File, probeRpm: Int): FanSource.Sysfs {
+        val levelFile = findSysfsFanLevelFile(rpmFile)
+        Log.i(
+            ThemeEntry.TAG,
+            "Fan source locked: sysfs rpm=${rpmFile.path} (probe=$probeRpm) level=${levelFile?.path ?: "none"}"
+        )
+        return FanSource.Sysfs(rpmFile, levelFile)
+    }
+
+    private fun findSysfsFanLevelFile(rpmFile: File): File? {
+        val parent = rpmFile.parentFile
+        if (parent != null) {
+            for (name in fanLevelFileNames) {
+                val file = File(parent, name)
+                if (parseFanLevel(readFileTextIfExists(file)) != null) {
+                    return file
+                }
+            }
+        }
+        for (path in fanLevelNodes) {
+            val file = File(path)
+            if (parseFanLevel(readFileTextIfExists(file)) != null) {
+                return file
+            }
+        }
+        return null
+    }
+
+    private fun scanFanSysfsRpmFiles(): List<File> {
+        val found = LinkedHashSet<File>()
+
+        // 1. Standard Linux hwmon tachometer nodes: /sys/class/hwmon/hwmon*/fan*_input
+        runCatching { File("/sys/class/hwmon").listFiles() }.getOrNull()?.forEach { hwmon ->
+            runCatching { hwmon.listFiles() }.getOrNull()?.forEach { child ->
+                val name = child.name.lowercase()
+                if (child.isFile && name.startsWith("fan") && name.endsWith("_input")) {
+                    found.add(child)
+                }
+            }
+        }
+
+        // 2. Xiaomi platform & xm_power fan directories (soc:xiaomi_fan, odm:xiaomi_fan, pwm_fan)
+        for (parentPath in listOf(
+            "/sys/devices/platform/soc",
+            "/sys/devices/platform/odm",
+            "/sys/class/xm_power/hw_monitor"
+        )) {
+            runCatching { File(parentPath).listFiles() }.getOrNull()?.forEach { sub ->
+                val subName = sub.name.lowercase()
+                if (sub.isDirectory && (subName.contains("fan") || subName.contains("cooler"))) {
+                    collectFanFilesInDir(sub, found)
+                }
+            }
+        }
+
+        // 3. Vendor sysfs classes whose directory name identifies a fan or cooler
+        runCatching { File("/sys/class").listFiles() }.getOrNull()?.forEach { classDir ->
+            val clsName = classDir.name.lowercase()
+            if (!(clsName.contains("fan") || clsName.contains("cooler"))) return@forEach
+            collectFanFilesInDir(classDir, found)
+            runCatching { classDir.listFiles() }.getOrNull()?.forEach { sub ->
+                if (sub.isDirectory) {
+                    collectFanFilesInDir(sub, found)
+                }
+            }
+        }
+
+        // 4. Thermal cooling_device* whose type mentions fan
+        runCatching { File("/sys/class/thermal").listFiles() }.getOrNull()?.forEach { dir ->
+            if (!dir.name.startsWith("cooling_device")) return@forEach
+            val type = readFileTextIfExists(File(dir, "type"))?.trim()?.lowercase() ?: return@forEach
+            if (type.contains("fan")) {
+                collectFanFilesInDir(dir, found)
+            }
+        }
+
+        return found.toList()
+    }
+
+    private fun collectFanFilesInDir(dir: File, out: MutableSet<File>) {
+        for (name in fanRpmFileNames) {
+            val candidate = File(dir, name)
+            if (runCatching { candidate.isFile && candidate.canRead() }.getOrDefault(false)) {
+                out.add(candidate)
+            }
+        }
+    }
+
+    private fun readFileTextIfExists(file: File): String? {
+        if (!runCatching { file.isFile }.getOrDefault(false)) return null
+        return runCatching { file.readText() }.getOrNull()
+    }
+
+    private fun invokeMiChargePath(source: FanSource.ImiCharge, name: String): String? {
+        return runCatching {
+            source.getPathMethod.invoke(source.instance, name)?.toString()
+        }.getOrNull()
+    }
+
+    private fun parseNonNegativeFanRpm(raw: String?): Int? {
+        val value = parseFirstNumber(raw)?.toInt() ?: return null
+        return value.takeIf { it in 0..FAN_MAX_SANE_RPM }
+    }
+
+    private fun parseRunningFanRpm(raw: String?): Int? {
+        val value = parseFirstNumber(raw)?.toInt() ?: return null
+        return value.takeIf { it in FAN_MIN_RUNNING_RPM..FAN_MAX_SANE_RPM }
+    }
+
+    private fun parseFanLevel(raw: String?): Int? {
+        val value = parseFirstNumber(raw)?.toInt() ?: return null
+        return value.takeIf { it in FAN_LEVEL_MIN..FAN_LEVEL_MAX }
     }
 
     private fun parseFirstNumber(raw: String?): Double? {
@@ -160,36 +624,456 @@ internal object Telemetry {
         return match.value.toDoubleOrNull()
     }
 
-    private fun readMiChargePath(instance: Any, name: String): String? {
-        return runCatching {
-            val method = instance.javaClass.getMethod("getMiChargePath", String::class.java)
-            method.invoke(instance, name)?.toString()
-        }.getOrNull()
+    /**
+     * Reads peak SoC / CPU die temperature in Celsius from cached thermal_zone
+     * nodes discovered once per process. Excludes non-temperature zones like
+     * Qualcomm's `socd` (state-of-charge drop) and PMIC/BCL/battery sensors.
+     */
+    fun readSocTempCelsius(): Double? {
+        val files = resolveSocThermalFiles()
+        if (files.isEmpty()) return null
+        var maxTemp: Double? = null
+        for (file in files) {
+            val temp = parseThermalCelsius(readFileTextIfExists(file)) ?: continue
+            if (maxTemp == null || temp > maxTemp) {
+                maxTemp = temp
+            }
+        }
+        return maxTemp
     }
 
-    private fun imiCharge(): Any? {
-        imiChargeInstance?.let { return it }
-        val now = SystemClock.elapsedRealtime()
-        if (now - imiChargeFailedAt < 10_000L) return null
-
+    private fun resolveSocThermalFiles(): List<File> {
+        socThermalFiles?.let { return it }
         synchronized(this) {
-            imiChargeInstance?.let { return it }
-            if (SystemClock.elapsedRealtime() - imiChargeFailedAt < 10_000L) return null
+            socThermalFiles?.let { return it }
+            val primary = ArrayList<File>()
+            val secondary = ArrayList<File>()
+            val dirs = runCatching { File("/sys/class/thermal").listFiles() }.getOrNull()
+            dirs?.forEach { dir ->
+                if (!dir.name.startsWith("thermal_zone")) return@forEach
+                val type = readFileTextIfExists(File(dir, "type"))?.trim()?.lowercase()
+                    ?: return@forEach
+                if (isExcludedSocThermalType(type)) return@forEach
+                val tempFile = File(dir, "temp")
+                if (parseThermalCelsius(readFileTextIfExists(tempFile)) == null) return@forEach
 
-            val instance = runCatching {
-                val type = Class.forName("miui.util.IMiCharge")
-                val getInstance = type.methods.firstOrNull {
-                    it.name == "getInstance" && it.parameterCount == 0
-                } ?: return@runCatching null
-                getInstance.invoke(null)
-            }.getOrNull()
-
-            if (instance != null) {
-                imiChargeInstance = instance
-                return instance
+                when {
+                    isPrimarySocThermalType(type) -> primary.add(tempFile)
+                    isSecondarySocThermalType(type) -> secondary.add(tempFile)
+                }
             }
-            imiChargeFailedAt = SystemClock.elapsedRealtime()
-            return null
+            val chosen = if (primary.isNotEmpty()) primary else secondary
+            socThermalFiles = chosen
+            Log.i(ThemeEntry.TAG, "SoC thermal zones locked: count=${chosen.size}")
+            return chosen
+        }
+    }
+
+    private fun isExcludedSocThermalType(type: String): Boolean {
+        if (type == "socd" || type.startsWith("socd")) return true
+        val blocked = listOf(
+            "bcl", "vbat", "ibat", "batt", "pmic", "pm8", "pmr", "pmih",
+            "usb", "chg", "charger", "skin", "board", "shell", "quiet",
+            "xo", "modem", "mdm", "wifi", "cam", "flash", "display",
+            "conn", "pa_therm", "ddr", "memory", "aoss", "nsp", "video"
+        )
+        return blocked.any { type.contains(it) }
+    }
+
+    private fun isPrimarySocThermalType(type: String): Boolean {
+        return type.startsWith("cpuss-") ||
+            type.startsWith("cpu-") ||
+            type == "soc_thermal" ||
+            type == "soc-thermal" ||
+            type == "soc_max" ||
+            type == "mtktscpu" ||
+            type.contains("cpu_cluster") ||
+            type.contains("big_cluster") ||
+            type.contains("prime_cluster")
+    }
+
+    private fun isSecondarySocThermalType(type: String): Boolean {
+        return type == "cpu_therm" ||
+            type == "ap_ntc" ||
+            type.startsWith("gpuss-") ||
+            type.startsWith("tsens_tz_sensor") ||
+            type.contains("cpu")
+    }
+
+    /**
+     * Reads battery temperature (°C), charging-only power (W), and signed
+     * charge/discharge power (+W charging, -W discharging) using Android's
+     * standard sticky battery broadcast + BatteryManager API, with a cached
+     * thermal_zone fallback for battery temperature.
+     */
+    fun readBatteryTelemetry(
+        context: Context,
+        needTemp: Boolean,
+        needPower: Boolean,
+        needSignedPower: Boolean = false
+    ): BatteryTelemetry {
+        if (!needTemp && !needPower && !needSignedPower) return BatteryTelemetry(null, null, null)
+
+        val intent = runCatching {
+            context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+
+        val tempCelsius = if (needTemp) {
+            val extraTemp = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+                ?: Int.MIN_VALUE
+            val fromBroadcast = if (extraTemp != Int.MIN_VALUE && extraTemp in -200..1000) {
+                extraTemp / 10.0
+            } else {
+                null
+            }
+            fromBroadcast ?: readFallbackBatteryTempCelsius()
+        } else {
+            null
+        }
+
+        val powerSample = if (needPower || needSignedPower) {
+            readBatteryPowerSample(context, intent)
+        } else {
+            null
+        }
+        val chargePowerWatts = if (needPower) powerSample?.chargeOnlyWatts else null
+        val signedPowerWatts = if (needSignedPower) powerSample?.signedWatts else null
+
+        return BatteryTelemetry(tempCelsius, chargePowerWatts, signedPowerWatts)
+    }
+
+    private data class PowerSample(
+        val chargeOnlyWatts: Double?,
+        val signedWatts: Double?
+    )
+
+    private fun readFallbackBatteryTempCelsius(): Double? {
+        if (!batteryThermalProbed) {
+            synchronized(this) {
+                if (!batteryThermalProbed) {
+                    batteryThermalProbed = true
+                    val dirs = runCatching { File("/sys/class/thermal").listFiles() }.getOrNull()
+                    batteryThermalFile = dirs?.firstOrNull { dir ->
+                        dir.name.startsWith("thermal_zone") &&
+                            readFileTextIfExists(File(dir, "type"))?.trim()
+                                .equals("battery", ignoreCase = true)
+                    }?.let { File(it, "temp") }
+                        ?: File("/sys/class/power_supply/battery/temp").takeIf {
+                            readFileTextIfExists(it) != null
+                        }
+                }
+            }
+        }
+        val file = batteryThermalFile ?: return null
+        return parseThermalCelsius(readFileTextIfExists(file))
+    }
+
+    private fun readBatteryPowerSample(context: Context, batteryIntent: Intent?): PowerSample? {
+        val intent = batteryIntent ?: return null
+        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val charging = plugged != 0 && (
+            status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+            )
+
+        val rawVoltage = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)
+        val voltageV = when {
+            rawVoltage > 100_000 -> rawVoltage / 1_000_000.0
+            rawVoltage > 0 -> rawVoltage / 1_000.0
+            else -> return null
+        }
+
+        val bm = context.getSystemService(BatteryManager::class.java)
+        var currentKnown = false
+        val currentUa = bm?.let {
+            val now = it.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+            if (now != Long.MIN_VALUE && now != 0L) {
+                currentKnown = true
+                now
+            } else {
+                val avg = it.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)
+                if (avg != Long.MIN_VALUE && avg != 0L) {
+                    currentKnown = true
+                    avg
+                } else if (now == 0L || avg == 0L) {
+                    currentKnown = true
+                    0L
+                } else {
+                    Long.MIN_VALUE
+                }
+            }
+        } ?: Long.MIN_VALUE
+
+        if (!currentKnown || currentUa == Long.MIN_VALUE) {
+            val fullZero = if (charging && status == BatteryManager.BATTERY_STATUS_FULL) 0.0 else null
+            return PowerSample(chargeOnlyWatts = fullZero, signedWatts = fullZero)
+        }
+
+        val currentA = abs(currentUa) / 1_000_000.0
+        val magnitudeW = (voltageV * currentA).takeIf { it in 0.0..300.0 } ?: return null
+        val chargeOnly = if (charging) magnitudeW else null
+        val signed = when {
+            magnitudeW < 0.05 -> 0.0
+            charging -> magnitudeW
+            else -> -magnitudeW
+        }
+        return PowerSample(chargeOnlyWatts = chargeOnly, signedWatts = signed)
+    }
+
+    private fun parseThermalCelsius(raw: String?): Double? {
+        val value = parseFirstNumber(raw) ?: return null
+        val celsius = when {
+            value >= 1_000.0 -> value / 1_000.0
+            value > 130.0 -> value / 10.0
+            else -> value
+        }
+        return celsius.takeIf { it in 1.0..130.0 }
+    }
+
+    private const val MAX_SUPPORTED_CPU_CORES = 16
+    private val cpuDirNameRegex = Regex("""^cpu(\d+)$""")
+
+    /**
+     * Returns total physical/present CPU core count (cached once per process,
+     * and dynamically expanded if /proc/stat later reports a higher core ID).
+     */
+    fun cpuCoreCount(): Int {
+        val cached = cachedCoreCount
+        if (cached > 0) return cached
+        val fromPresent = parseCpuPresentCount(
+            readFileTextIfExists(File("/sys/devices/system/cpu/present"))
+        ) ?: 0
+        val fromPossible = parseCpuPresentCount(
+            readFileTextIfExists(File("/sys/devices/system/cpu/possible"))
+        ) ?: 0
+        val fromCpuDirs = scanCpuDirCoreCount()
+        val fromRuntime = Runtime.getRuntime().availableProcessors()
+        val count = maxOf(fromPresent, fromPossible, fromCpuDirs, fromRuntime)
+            .coerceIn(1, MAX_SUPPORTED_CPU_CORES)
+        cachedCoreCount = count
+        return count
+    }
+
+    private fun scanCpuDirCoreCount(): Int {
+        val dirs = runCatching { File("/sys/devices/system/cpu").listFiles() }.getOrNull()
+            ?: return 0
+        var maxIdx = -1
+        for (entry in dirs) {
+            if (!entry.isDirectory) continue
+            val match = cpuDirNameRegex.matchEntire(entry.name) ?: continue
+            val idx = match.groupValues[1].toIntOrNull() ?: continue
+            if (idx > maxIdx) maxIdx = idx
+        }
+        return if (maxIdx >= 0) maxIdx + 1 else 0
+    }
+
+    private fun parseCpuPresentCount(raw: String?): Int? {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        var maxIdx = -1
+        for (part in text.split(',')) {
+            val trimmed = part.trim()
+            if (trimmed.isEmpty()) continue
+            val dash = trimmed.indexOf('-')
+            val hi = if (dash >= 0) {
+                trimmed.substring(dash + 1).toIntOrNull()
+            } else {
+                trimmed.toIntOrNull()
+            } ?: return null
+            if (hi > maxIdx) maxIdx = hi
+        }
+        return if (maxIdx >= 0) maxIdx + 1 else null
+    }
+
+    /**
+     * Reads per-core CPU utilization (%) via /proc/stat deltas, falling back to
+     * cpufreq scaling ratio if /proc/stat is blocked by SELinux.
+     */
+    fun readCpuCoreUsages(): List<CpuCoreUsage> {
+        val count = cpuCoreCount()
+        readProcStatCoreUsages(count)?.let { return it }
+        return readCpuFreqFallbackUsages(count)
+    }
+
+    private fun readProcStatCoreUsages(initialCoreCount: Int): List<CpuCoreUsage>? {
+        synchronized(coreStatLock) {
+            val now = SystemClock.elapsedRealtime()
+            val first = readProcStatSnapshot() ?: return null
+            var coreCount = expandCoreCountFromSnapshot(initialCoreCount, first)
+            if (prevCoreStats.isEmpty() || now - prevCoreStatsAt > 5_000L) {
+                prevCoreStats = first
+                prevCoreStatsAt = now
+                // Brief delta window on initial/stale sample so the first render
+                // quickly updates from 0% to real utilization.
+                runCatching { Thread.sleep(80L) }
+                val second = readProcStatSnapshot() ?: return null
+                coreCount = expandCoreCountFromSnapshot(coreCount, second)
+                val result = computeCoreDeltas(coreCount, first, second)
+                prevCoreStats = second
+                prevCoreStatsAt = SystemClock.elapsedRealtime()
+                return result
+            }
+            val result = computeCoreDeltas(coreCount, prevCoreStats, first)
+            prevCoreStats = first
+            prevCoreStatsAt = now
+            return result
+        }
+    }
+
+    private fun expandCoreCountFromSnapshot(
+        currentCount: Int,
+        snapshot: Map<Int, CoreStatSample>
+    ): Int {
+        val maxIdx = snapshot.keys.maxOrNull() ?: return currentCount
+        val needed = (maxIdx + 1).coerceIn(1, MAX_SUPPORTED_CPU_CORES)
+        if (needed > currentCount) {
+            cachedCoreCount = needed
+            return needed
+        }
+        return currentCount
+    }
+
+    private fun computeCoreDeltas(
+        coreCount: Int,
+        prev: Map<Int, CoreStatSample>,
+        curr: Map<Int, CoreStatSample>
+    ): List<CpuCoreUsage> {
+        val list = ArrayList<CpuCoreUsage>(coreCount)
+        for (i in 0 until coreCount) {
+            val p = prev[i]
+            val c = curr[i]
+            val pct = when {
+                c == null -> 0.0 // core currently offline
+                p == null -> 0.0 // core just came online; next tick computes full delta
+                else -> {
+                    val dTotal = c.total - p.total
+                    val dIdle = (c.idle - p.idle).coerceAtLeast(0L)
+                    if (dTotal > 0L) {
+                        ((dTotal - dIdle).toDouble() / dTotal.toDouble() * 100.0)
+                            .coerceIn(0.0, 100.0)
+                    } else {
+                        0.0
+                    }
+                }
+            }
+            list.add(CpuCoreUsage(i, pct))
+        }
+        return list
+    }
+
+    private fun readProcStatSnapshot(): Map<Int, CoreStatSample>? {
+        return try {
+            val file = File("/proc/stat")
+            if (!file.isFile) return null
+            val map = HashMap<Int, CoreStatSample>(12)
+            file.bufferedReader().use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (!line.startsWith("cpu")) break
+                    val match = coreStatLineRegex.matchEntire(line) ?: continue
+                    val idx = match.groupValues[1].toIntOrNull() ?: continue
+                    val parts = match.groupValues[2].trim().split(Regex("""\s+"""))
+                    if (parts.size < 4) continue
+                    val user = parts.getOrNull(0)?.toLongOrNull() ?: 0L
+                    val nice = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+                    val system = parts.getOrNull(2)?.toLongOrNull() ?: 0L
+                    val idle = parts.getOrNull(3)?.toLongOrNull() ?: 0L
+                    val iowait = parts.getOrNull(4)?.toLongOrNull() ?: 0L
+                    val irq = parts.getOrNull(5)?.toLongOrNull() ?: 0L
+                    val softirq = parts.getOrNull(6)?.toLongOrNull() ?: 0L
+                    val steal = parts.getOrNull(7)?.toLongOrNull() ?: 0L
+                    val idleAll = idle + iowait
+                    val total = user + nice + system + idle + iowait + irq + softirq + steal
+                    map[idx] = CoreStatSample(total, idleAll)
+                }
+            }
+            map.takeIf { it.isNotEmpty() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun readCpuFreqFallbackUsages(coreCount: Int): List<CpuCoreUsage> {
+        val list = ArrayList<CpuCoreUsage>(coreCount)
+        for (i in 0 until coreCount) {
+            val base = "/sys/devices/system/cpu/cpu$i/cpufreq"
+            val cur = readFileTextIfExists(File("$base/scaling_cur_freq"))?.trim()?.toDoubleOrNull()
+            val max = readFileTextIfExists(File("$base/cpuinfo_max_freq"))?.trim()?.toDoubleOrNull()
+                ?: readFileTextIfExists(File("$base/scaling_max_freq"))?.trim()?.toDoubleOrNull()
+            val pct = if (cur != null && max != null && max > 0.0) {
+                (cur / max * 100.0).coerceIn(0.0, 100.0)
+            } else {
+                null
+            }
+            list.add(CpuCoreUsage(i, pct))
+        }
+        return list
+    }
+
+    private data class PingEndpoint(val host: String, val port: Int)
+
+    private val pingEndpoints = listOf(
+        PingEndpoint("119.29.29.29", 53),
+        PingEndpoint("223.5.5.5", 53),
+        PingEndpoint("223.5.5.5", 443),
+        PingEndpoint("1.1.1.1", 53),
+        PingEndpoint("8.8.8.8", 53)
+    )
+
+    @Volatile
+    private var cachedPingEndpoint: PingEndpoint? = null
+
+    private val pingTimeRegex = Regex("""time=([0-9]+(?:\.[0-9]+)?)\s*ms""")
+
+    private const val PING_TIMEOUT_MS = 800
+
+    /**
+     * Measures network round-trip latency (ms) via a lightweight TCP connect
+     * to a cached Anycast DNS endpoint, falling back to ICMP ping if TCP is
+     * blocked. Only called when the user selects the Ping curve and the sidebar
+     * is visible.
+     */
+    fun readPingMs(): Double? {
+        cachedPingEndpoint?.let { cached ->
+            measureTcpRttMs(cached)?.let { return it }
+            cachedPingEndpoint = null
+        }
+
+        for (endpoint in pingEndpoints) {
+            val rtt = measureTcpRttMs(endpoint) ?: continue
+            cachedPingEndpoint = endpoint
+            return rtt
+        }
+
+        return measureIcmpPingMs("119.29.29.29")
+            ?: measureIcmpPingMs("223.5.5.5")
+    }
+
+    private fun measureTcpRttMs(endpoint: PingEndpoint): Double? {
+        return try {
+            Socket().use { socket ->
+                val startNs = SystemClock.elapsedRealtimeNanos()
+                socket.connect(InetSocketAddress(endpoint.host, endpoint.port), PING_TIMEOUT_MS)
+                val elapsedMs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000.0
+                elapsedMs.takeIf { it in 0.5..9999.0 }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun measureIcmpPingMs(host: String): Double? {
+        return try {
+            val process = ProcessBuilder("/system/bin/ping", "-c", "1", "-W", "1", host)
+                .redirectErrorStream(true)
+                .start()
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            process.waitFor()
+            val match = pingTimeRegex.find(output) ?: return null
+            match.groupValues[1].toDoubleOrNull()?.takeIf { it in 0.5..9999.0 }
+        } catch (_: Throwable) {
+            null
         }
     }
 }

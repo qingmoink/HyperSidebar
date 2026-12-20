@@ -10,6 +10,8 @@ import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.qingmoink.hypersidebar.ChartMetric
+import com.qingmoink.hypersidebar.SidebarMetric
 import com.qingmoink.hypersidebar.ThemePrefs
 import com.qingmoink.hypersidebar.ThemeEntry
 import com.qingmoink.hypersidebar.PreviewProvider
@@ -41,6 +43,12 @@ internal class AppController(private val context: Context) {
         private set
 
     var enabled by mutableStateOf(true)
+        private set
+    var visibleMetrics by mutableStateOf(SidebarMetric.DEFAULT_ENABLED)
+        private set
+    var detailedCoreUsage by mutableStateOf(false)
+        private set
+    var chartMetric by mutableStateOf(ChartMetric.DEFAULT)
         private set
     var backgroundEnabled by mutableStateOf(false)
         private set
@@ -117,6 +125,9 @@ internal class AppController(private val context: Context) {
     private fun readPreferences() {
         val p = prefs ?: return
         enabled = p.getBoolean(ThemePrefs.KEY_ENABLED, true)
+        visibleMetrics = SidebarMetric.parse(p.getString(ThemePrefs.KEY_VISIBLE_METRICS, null))
+        detailedCoreUsage = p.getBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, false)
+        chartMetric = ChartMetric.parse(p.getString(ThemePrefs.KEY_CHART_METRIC, null))
         backgroundEnabled = p.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false)
         backgroundOpacity = p.getFloat(
             ThemePrefs.KEY_BACKGROUND_OPACITY,
@@ -127,6 +138,22 @@ internal class AppController(private val context: Context) {
             File(context.filesDir, ThemePrefs.PORTRAIT_LOCAL).isFile
         hasLandscape = p.getBoolean(ThemePrefs.KEY_LANDSCAPE_SET, false) ||
             File(context.filesDir, ThemePrefs.LANDSCAPE_LOCAL).isFile
+        mirrorLiveConfig(p.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0))
+    }
+
+    private fun mirrorLiveConfig(backgroundRevision: Int? = null) {
+        val local = context.getSharedPreferences(PreviewProvider.CONFIG_PREFS, Context.MODE_PRIVATE)
+        val rev = backgroundRevision ?: local.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0)
+        local.edit()
+            .putBoolean(PreviewProvider.KEY_SYNCED, true)
+            .putBoolean(ThemePrefs.KEY_ENABLED, enabled)
+            .putString(ThemePrefs.KEY_VISIBLE_METRICS, SidebarMetric.encode(visibleMetrics))
+            .putBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, detailedCoreUsage)
+            .putString(ThemePrefs.KEY_CHART_METRIC, chartMetric.key)
+            .putBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, backgroundEnabled)
+            .putFloat(ThemePrefs.KEY_BACKGROUND_OPACITY, backgroundOpacity)
+            .putInt(ThemePrefs.KEY_BACKGROUND_REVISION, rev)
+            .commit()
     }
 
     private fun loadLocalPreviews() {
@@ -309,6 +336,35 @@ internal class AppController(private val context: Context) {
         writePrefs { it.putBoolean(ThemePrefs.KEY_ENABLED, value) }
     }
 
+    fun updateMetricEnabled(metric: SidebarMetric, checked: Boolean) {
+        val next = LinkedHashSet(visibleMetrics)
+        if (checked) next.add(metric) else next.remove(metric)
+        visibleMetrics = next
+        writePrefs { it.putString(ThemePrefs.KEY_VISIBLE_METRICS, SidebarMetric.encode(next)) }
+    }
+
+    fun updateDetailedCoreUsage(value: Boolean) {
+        detailedCoreUsage = value
+        writePrefs { it.putBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, value) }
+    }
+
+    fun updateChartMetric(value: ChartMetric) {
+        chartMetric = value
+        writePrefs { it.putString(ThemePrefs.KEY_CHART_METRIC, value.key) }
+    }
+
+    fun resetMetricSettings() {
+        visibleMetrics = SidebarMetric.DEFAULT_ENABLED
+        detailedCoreUsage = false
+        writePrefs {
+            it.putString(
+                ThemePrefs.KEY_VISIBLE_METRICS,
+                SidebarMetric.encode(SidebarMetric.DEFAULT_ENABLED)
+            )
+            it.putBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, false)
+        }
+    }
+
     fun updateBackgroundEnabled(value: Boolean) {
         backgroundEnabled = value
         writePrefs { it.putBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, value) }
@@ -380,6 +436,7 @@ internal class AppController(private val context: Context) {
         }
         try {
             block(p.edit()).apply()
+            mirrorLiveConfig()
             return true
         } catch (t: Throwable) {
             Log.w("PerfThemeApp", "write remote preferences failed", t)
@@ -429,6 +486,7 @@ internal class AppController(private val context: Context) {
                         hasLandscape = true
                     }
                     backgroundEnabled = true
+                    mirrorLiveConfig(revision)
                     message = localized(
                         context,
                         "${kind.label(false)}背景已保存",
@@ -443,6 +501,70 @@ internal class AppController(private val context: Context) {
                         context,
                         "背景保存失败：${t.message ?: "未知错误"}",
                         "Failed to save background: ${t.message ?: "Unknown error"}"
+                    )
+                }
+                Result.failure(t)
+            }
+        }
+    }
+
+    suspend fun resetCustomizationSettings(): Result<Unit> {
+        val svc = service
+        val p = prefs
+        return withContext(Dispatchers.IO) {
+            try {
+                val service = svc ?: error(
+                    localized(context, "Xposed 服务未连接", "Xposed service is not connected")
+                )
+                val preferences = p ?: error(
+                    localized(context, "模块设置未就绪", "Module settings are not ready")
+                )
+                runCatching { service.deleteRemoteFile(ThemePrefs.PORTRAIT_FILE) }
+                runCatching { service.deleteRemoteFile(ThemePrefs.LANDSCAPE_FILE) }
+                File(context.filesDir, ThemePrefs.PORTRAIT_LOCAL).delete()
+                File(context.filesDir, ThemePrefs.LANDSCAPE_LOCAL).delete()
+                val revision = preferences.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0) + 1
+                preferences.edit()
+                    .putString(ThemePrefs.KEY_CHART_METRIC, ChartMetric.DEFAULT.key)
+                    .putString(
+                        ThemePrefs.KEY_VISIBLE_METRICS,
+                        SidebarMetric.encode(SidebarMetric.DEFAULT_ENABLED)
+                    )
+                    .putBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, false)
+                    .putBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false)
+                    .putFloat(
+                        ThemePrefs.KEY_BACKGROUND_OPACITY,
+                        ThemePrefs.DEFAULT_BACKGROUND_OPACITY
+                    )
+                    .putBoolean(ThemePrefs.KEY_PORTRAIT_SET, false)
+                    .putBoolean(ThemePrefs.KEY_LANDSCAPE_SET, false)
+                    .putInt(ThemePrefs.KEY_BACKGROUND_REVISION, revision)
+                    .apply()
+                withContext(Dispatchers.Main) {
+                    chartMetric = ChartMetric.DEFAULT
+                    visibleMetrics = SidebarMetric.DEFAULT_ENABLED
+                    detailedCoreUsage = false
+                    backgroundEnabled = false
+                    backgroundOpacity = ThemePrefs.DEFAULT_BACKGROUND_OPACITY
+                    hasPortrait = false
+                    hasLandscape = false
+                    portraitPreview = null
+                    landscapePreview = null
+                    mirrorLiveConfig(revision)
+                    message = localized(
+                        context,
+                        "已恢复默认自定义设置",
+                        "Default customization settings restored"
+                    )
+                }
+                Result.success(Unit)
+            } catch (t: Throwable) {
+                Log.w("PerfThemeApp", "reset customization settings failed", t)
+                withContext(Dispatchers.Main) {
+                    message = localized(
+                        context,
+                        "恢复默认设置失败：${t.message ?: "未知错误"}",
+                        "Failed to reset settings: ${t.message ?: "Unknown error"}"
                     )
                 }
                 Result.failure(t)
@@ -481,6 +603,7 @@ internal class AppController(private val context: Context) {
                     hasLandscape = false
                     portraitPreview = null
                     landscapePreview = null
+                    mirrorLiveConfig(revision)
                     message = localized(context, "已恢复默认背景", "Default background restored")
                 }
                 Result.success(Unit)

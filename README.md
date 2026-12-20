@@ -13,25 +13,32 @@
 
 ## 功能
 
-- **帧率卡片与 1 分钟曲线**：将原厂圆形帧率球替换为帧率数字加 1 分钟曲线的卡片。
-- **GPU 占用率、风扇 RPM**：在原厂 CPU / 内存下方增加 GPU 与风扇指标行。
-- **模式配色**：均衡模式和狂暴模式拥有各自的风扇 / GPU 横条与帧率曲线配色。
+- **可自定义 1 分钟曲线卡片**：
+  - 将原厂圆形帧率球替换为实时读数加 1 分钟曲线卡片；
+  - 支持自由切换 `帧率（FPS）`、`SoC 温度（°C）`、`电池温度（°C）`、`充放电功率（W）`、`风扇转速（RPM）`、`网络延迟（ms）`（侧边栏显示 `Ping`）；
+  - 游戏在前台运行期间持续采集 1 分钟曲线，切出未杀后台暂停、切换或重启游戏自动重置。
+- **可自定义性能指标与详细核心模式**：
+  - 支持自由勾选显示 `CPU 占用率`、`内存占用率`、`GPU 占用率`、`风扇转速`、`SoC 温度`、`电池温度`、`充电功率`，未开启项不进行轮询采集；
+  - 支持「显示详细核心利用率」模式，适配 10 核及最多 16 核 SoC 的分核负载实时展示；
+  - 均衡模式和狂暴模式拥有各自的高亮配色。
+- **直驱供电快捷开关卡片**：
+  - 在「网络加速 / 内存优化」下方提供横竖屏自适应的直驱供电长卡片与胶囊开关（`关闭 / 开启`）；
+  - 直接控制硬件直驱供电且不干扰系统游戏自动开启逻辑，并与 HyperOS「智能充电生效中」弹出式通知双向联动。
 - **自定义背景**：
-  - 分别设置竖屏 / 横屏侧边栏背景图；
-  - 调整背景不透明度；
+  - 分别设置竖屏 / 横屏侧边栏背景图与不透明度；
   - 自动抓取真实侧边栏宽高比，预览直接使用实际界面截图；
-  - 一键恢复默认背景。
-- **Miuix 界面**：
+  - 支持一键恢复默认设置与默认显示项（带二次确认）。
+- **Miuix 界面与外观定制**：
   - 首页实时状态卡和设备信息；
-  - 设置页使用 Miuix 卡片、开关、滑块与下拉选择窗口；
-  - 主题模式支持跟随系统 / 浅色 / 深色；
+  - 「自定义选项」二级菜单整合曲线图表、显示数据、背景自定义与重置功能，修改即时同步生效；
+  - 「外观」分区支持主题模式（跟随系统 / 浅色 / 深色）、底部导航栏样式（标准底栏 / 悬浮底栏）、底部导航栏标签显示方式（图标和文本 / 仅图标 / 仅文字）、顶栏与底栏实时模糊效果（Android 13+，支持 `轻透磨砂` 与 iPhone 液态玻璃风格 `柔光玻璃`）以及预测性返回动画开关；
   - 应用语言支持跟随系统 / 简体中文 / English。
 - **重启作用域**：通过顶部栏的刷新图标重启手机管家进程，需要 root 权限。
-- **GitHub 主页入口**：关于页可直接打开项目作者主页。
+- **GitHub 主页与更新检查**：关于页支持检查更新并直接访问项目仓库。
 
 ## 环境要求
 
-- Android 12+（API 31+）
+- Android 12+（API 31+；顶栏/底栏实时模糊需 Android 13+）
 - LSPosed，libxposed API 102
 - 作用域：`com.miui.securitycenter`
 - 支持 `GameToolboxMainView.setRootView(...)` 的新版 HyperOS 游戏工具箱
@@ -55,14 +62,13 @@
 
 - **首页状态卡**：显示 Xposed 连接、作用域、手机管家进程加载情况；点击状态卡可刷新。
 - **设置 → 总开关**：关闭后保持原厂界面，重新打开侧边栏后生效。
-- **设置 → 主题**：仅切换 App 自身界面，不影响游戏侧边栏里的配色。
+- **设置 → 自定义选项**：
+  - 切换 1 分钟曲线内容；
+  - 进入「显示数据」自由勾选性能指标或开启「显示详细核心利用率」；
+  - 开启「启用自定义背景」后进入「自定义背景设置」，打开一次游戏工具箱生成真实侧边栏预览，再裁剪竖屏 / 横屏图片并调整不透明度；
+  - 需要还原时可点击底部「重置 → 恢复默认设置」。
+- **设置 → 外观**：调整主题模式、底栏样式与标签显示方式、实时模糊与材质风格（轻透磨砂 / 柔光玻璃）及预测性返回动画（仅影响 App 自身界面）。
 - **设置 → 语言**：在“跟随系统 / 简体中文 / English”之间切换。
-- **设置 → 背景自定义**：
-  1. 打开“启用自定义背景”；
-  2. 进入“自定义背景设置”；
-  3. 打开一次游戏工具箱以生成真实侧边栏预览；
-  4. 选择竖屏 / 横屏背景图并裁剪；
-  5. 调整不透明度；如需还原，点击“恢复默认”。
 
 > 游戏工具箱的真实界面抓图需要手机管家进程运行过一次；竖屏和横屏分别需要打开对应方向的工具箱一次。
 
@@ -70,8 +76,8 @@
 
 - 仅面向带有 `GameToolboxMainView.setRootView` 的现代 HyperOS 游戏工具箱；不同手机管家版本布局或资源 ID 可能变化。
 - GPU 利用率依赖设备内核和 sysfs / 原厂回调；部分设备可能只能显示 0% 或“无数据”。
-- 风扇 RPM 依赖 `miui.util.IMiCharge` 相关接口；接口不可用时显示“无数据”。
-- 帧率曲线依赖原厂 `tv_fps` 持续更新；宿主停止刷新时曲线会停在最后一次有效值。
+- 风扇转速优先读取 `miui.util.IMiCharge`，并支持多路径 sysfs 懒加载兜底；无风扇机型或关闭时显示“无数据”。
+- 充电功率与直驱供电依赖设备电池与 `IMiCharge` 接口支持；未充电时充电功率显示“无数据”。
 - 自定义背景抓图需要先打开游戏工具箱；未抓取到对应方向时使用 App 内默认比例。
 - “跟随系统”语言模式下，中文系统显示中文，其他系统语言显示英文。
 - 重启作用域需要 root；未授权或命令超时会弹出提示，不会修改其他设置。
@@ -88,7 +94,7 @@ Xposed 已连接，但手机管家进程尚未加载模块。打开一次游戏�
 
 **GPU / 风扇没有数据**
 
-先确认原厂性能面板本身是否能显示数据；GPU 数据需要设备内核暴露对应节点或原厂回调，风扇数据需要 `IMiCharge` 接口可用。
+先确认原厂性能面板本身是否能显示数据；GPU 数据需要设备内核暴露对应节点或原厂回调，风扇数据需要硬件风扇与 `IMiCharge` / sysfs 节点支持。
 
 **自定义背景预览是空白**
 
@@ -98,18 +104,17 @@ Xposed 已连接，但手机管家进程尚未加载模块。打开一次游戏�
 
 重启作用域使用 `su -c` 执行；请确认已授予 root 权限。模块其他功能不依赖 root。
 
-**主题切换后游戏侧边栏没有变化**
+**外观设置修改后游戏侧边栏没有变化**
 
-App 的主题模式只改变 HyperSidebar 界面外观，不会改变游戏侧边栏的主题颜色。
+App 的外观选项仅改变 HyperSidebar 管理界面本身，不会影响游戏侧边栏的主题样式。
 
 ## 工作原理
 
-- Hook：`com.miui.securitycenter` 中游戏工具箱的 `GameToolboxMainView.setRootView(...)`。
-- 复用原厂 `tv_fps`、CPU / 内存 cell 和性能面板容器，避免截断宿主更新链路。
-- 在原厂 `fl_pag_layer` 内替换 FPS 内容，并在 CPU / 内存下方增加 GPU / 风扇行。
-- FPS 样本按秒采集，保留最近约 1 分钟的数据用于曲线。
-- 自定义背景和数据通过 libxposed 远程偏好 / 远程文件与手机管家进程通信。
-- App 通过导出的 ContentProvider 接收手机管家写入的真实侧边栏抓图，用于预览和裁剪。
+- Hook：`com.miui.securitycenter` 中游戏工具箱的 `GameToolboxMainView.setRootView(...)` 及通知关闭服务回调。
+- 复用原厂 `tv_fps`、性能面板容器与工具卡片网格，保留宿主原有数据链路。
+- 在原厂 `fl_pag_layer` 内替换曲线卡片，按需注入自定义性能指标行及直驱供电长卡片。
+- 游戏在前台期间后台持续维护最近 1 分钟的曲线样本，并按需采集已开启的遥测指标。
+- 自定义背景与实时配置通过 libxposed 远程偏好 / 远程文件及 `PreviewProvider` 与手机管家进程同步。
 
 ## 构建
 
@@ -120,10 +125,8 @@ App 的主题模式只改变 HyperSidebar 界面外观，不会改变游戏侧�
 - Android SDK 37
 - Android Studio 可直接导入项目
 
-本仓库没有提交 Gradle Wrapper，请使用已安装的 Gradle 或 Android Studio 构建：
-
 ```bash
-gradle :app:assembleRelease
+./gradlew :app:assembleRelease
 ```
 
 产物：
@@ -134,21 +137,24 @@ gradle :app:assembleRelease
 
 ```text
 app/src/main/java/com/qingmoink/hypersidebar/
-├── ThemeEntry.kt            libxposed 入口、宿主 Hook
-├── PanelTheme.kt            性能面板布局、FPS / 指标行注入
-├── FpsViews.kt              FPS 卡片与 1 分钟曲线
-├── MetricViews.kt           GPU / 风扇指标与横条
-├── Telemetry.kt             GPU / 风扇数据读取
-├── SidebarBackground.kt     背景文件和远程偏好
-├── PreviewProvider.kt       真实侧边栏抓图接收
-├── ThemePrefs.kt            远程偏好 key 定义
-├── MainActivity.kt          App 主界面
-└── ui/                      AppController、主题、语言和裁剪页
+├── ThemeEntry.kt            libxposed 入口、宿主与服务 Hook
+├── PanelTheme.kt            性能面板布局、曲线 / 指标 / 卡片注入
+├── ChartRecorder.kt         前台 1 分钟多指标曲线后台记录器
+├── FpsRecorder.kt           FPS 采样记录
+├── FpsViews.kt              1 分钟曲线卡片渲染
+├── MetricViews.kt           性能指标与多核心利用率视图
+├── BypassPowerCard.kt       直驱供电卡片、硬件控制与系统通知联动
+├── Telemetry.kt             CPU / 内存 / GPU / 风扇 / 温度 / 功率 / Ping 采集
+├── SidebarBackground.kt     背景文件与实时配置同步
+├── PreviewProvider.kt       真实侧边栏抓图与实时配置共享
+├── ThemePrefs.kt            远程偏好 key 与枚举定义
+├── MainActivity.kt          Miuix App 主界面与二级设置页
+└── ui/                      AppController、外观与模糊材质、页面过渡、裁剪页
 ```
 
 ## 第三方组件
 
-- [Miuix](https://github.com/compose-miuix-ui/miuix)：Compose Multiplatform 组件库，本项目界面基于 Miuix 0.9.3，使用其官方 logo 资源（Apache-2.0）。
+- [Miuix](https://github.com/compose-miuix-ui/miuix)：Compose Multiplatform 组件库，本项目界面基于 Miuix 0.9.3（含 `miuix-blur`），使用其官方 logo 资源（Apache-2.0）。
 - [libxposed](https://github.com/libxposed/api)：现代 Xposed / LSPosed 模块 API。
 
 ## 许可证

@@ -6,6 +6,7 @@ import android.content.Context
 import android.database.Cursor
 import android.net.Uri
 import android.os.Binder
+import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import java.io.File
 import java.io.FileNotFoundException
@@ -37,6 +38,49 @@ class PreviewProvider : ContentProvider() {
         selection: String?,
         selectionArgs: Array<out String>?
     ): Int = 0
+
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+        if (method != METHOD_GET_CONFIG) return null
+        if (!isTrustedCaller()) {
+            throw SecurityException("untrusted caller")
+        }
+        val ctx = context ?: return null
+        val prefs = ctx.getSharedPreferences(CONFIG_PREFS, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(KEY_SYNCED, false)) return null
+        return Bundle().apply {
+            putBoolean(ThemePrefs.KEY_ENABLED, prefs.getBoolean(ThemePrefs.KEY_ENABLED, true))
+            putString(
+                ThemePrefs.KEY_VISIBLE_METRICS,
+                prefs.getString(
+                    ThemePrefs.KEY_VISIBLE_METRICS,
+                    SidebarMetric.encode(SidebarMetric.DEFAULT_ENABLED)
+                )
+            )
+            putBoolean(
+                ThemePrefs.KEY_DETAILED_CORE_USAGE,
+                prefs.getBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, false)
+            )
+            putString(
+                ThemePrefs.KEY_CHART_METRIC,
+                prefs.getString(ThemePrefs.KEY_CHART_METRIC, ChartMetric.DEFAULT.key)
+            )
+            putBoolean(
+                ThemePrefs.KEY_BACKGROUND_ENABLED,
+                prefs.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false)
+            )
+            putFloat(
+                ThemePrefs.KEY_BACKGROUND_OPACITY,
+                prefs.getFloat(
+                    ThemePrefs.KEY_BACKGROUND_OPACITY,
+                    ThemePrefs.DEFAULT_BACKGROUND_OPACITY
+                )
+            )
+            putInt(
+                ThemePrefs.KEY_BACKGROUND_REVISION,
+                prefs.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0)
+            )
+        }
+    }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         if (!isTrustedCaller()) {
@@ -83,7 +127,11 @@ class PreviewProvider : ContentProvider() {
     companion object {
         const val AUTHORITY = "com.qingmoink.hypersidebar.previews"
         const val PREFS = "captured_sidebar_meta"
+        const val CONFIG_PREFS = "live_module_config"
+        const val METHOD_GET_CONFIG = "get_config"
+        const val KEY_SYNCED = "_synced"
         const val CAPTURE_DIR = "captured"
+        val CONTENT_URI: Uri = Uri.parse("content://$AUTHORITY")
 
         fun previewFile(context: Context, kind: String): File =
             File(File(context.filesDir, CAPTURE_DIR), "sidebar_$kind.png")

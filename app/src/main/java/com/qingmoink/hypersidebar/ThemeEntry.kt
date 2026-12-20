@@ -1,6 +1,7 @@
 package com.qingmoink.hypersidebar
 
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -19,7 +20,9 @@ import android.view.ViewGroup
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
+import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.util.WeakHashMap
 
 /**
@@ -34,8 +37,21 @@ class ThemeEntry : XposedModule() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sessions = WeakHashMap<ViewGroup, PanelTheme>()
     private var remotePrefs: SharedPreferences? = null
+    private var prefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     @Volatile
     private var themeEnabled = true
+    @Volatile
+    private var visibleMetrics: Set<SidebarMetric> = SidebarMetric.DEFAULT_ENABLED
+    @Volatile
+    private var detailedCoreUsage = false
+    @Volatile
+    private var chartMetric: ChartMetric = ChartMetric.DEFAULT
+    @Volatile
+    private var liveBackgroundEnabled: Boolean? = null
+    @Volatile
+    private var liveBackgroundOpacity: Float? = null
+    @Volatile
+    private var liveBackgroundRevision: Int = -1
     private val backgroundGeneration = WeakHashMap<ViewGroup, Int>()
     private val previewCaptureKeys = WeakHashMap<ViewGroup, String>()
 
@@ -66,12 +82,15 @@ class ThemeEntry : XposedModule() {
                     val result = chain.proceed()
                     val root = chain.thisObject as? ViewGroup
                     val prefs = currentPrefs()
-                    themeEnabled = prefs?.getBoolean(ThemePrefs.KEY_ENABLED, true) ?: themeEnabled
-                    if (root != null && themeEnabled) {
-                        mainHandler.post { ensureSession(root) }
-                    } else if (root != null) {
-                        mainHandler.post {
-                            FpsRecorder.reset(root.context)
+                    themeEnabled = prefs?.getBoolean(ThemePrefs.KEY_ENABLED, themeEnabled) ?: themeEnabled
+                    if (root != null) {
+                        if (themeEnabled) {
+                            mainHandler.post { ensureSession(root) }
+                        } else {
+                            mainHandler.post {
+                                FpsRecorder.reset(root.context)
+                                syncConfigFromProvider(root.context, pendingRoot = root)
+                            }
                         }
                     }
                     result
@@ -86,6 +105,7 @@ class ThemeEntry : XposedModule() {
         installModeSwitchHook(param.classLoader)
         installFrameRatePersistenceHooks(param.classLoader)
         installFrameRatePointHook(param.classLoader)
+        installBypassNotificationStopHook(param.classLoader)
     }
 
     private fun initRemotePreferences() {
@@ -93,20 +113,64 @@ class ThemeEntry : XposedModule() {
             val prefs = getRemotePreferences(ThemePrefs.GROUP)
             remotePrefs = prefs
             themeEnabled = prefs.getBoolean(ThemePrefs.KEY_ENABLED, true)
-            prefs.registerOnSharedPreferenceChangeListener { _, key ->
+            visibleMetrics = SidebarMetric.parse(prefs.getString(ThemePrefs.KEY_VISIBLE_METRICS, null))
+            detailedCoreUsage = prefs.getBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, false)
+            chartMetric = ChartMetric.parse(prefs.getString(ThemePrefs.KEY_CHART_METRIC, null))
+            FpsRecorder.setActiveChartMetric(null, chartMetric)
+            val listener = SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
                 when (key) {
                     ThemePrefs.KEY_ENABLED, null -> {
-                        themeEnabled = prefs.getBoolean(ThemePrefs.KEY_ENABLED, true)
-                        mainHandler.post { reapplyTheming() }
+                        themeEnabled = p.getBoolean(ThemePrefs.KEY_ENABLED, true)
+                        visibleMetrics = SidebarMetric.parse(
+                            p.getString(ThemePrefs.KEY_VISIBLE_METRICS, null)
+                        )
+                        detailedCoreUsage = p.getBoolean(
+                            ThemePrefs.KEY_DETAILED_CORE_USAGE,
+                            false
+                        )
+                        chartMetric = ChartMetric.parse(
+                            p.getString(ThemePrefs.KEY_CHART_METRIC, null)
+                        )
+                        mainHandler.post {
+                            reapplyTheming()
+                            reapplyVisibleMetrics()
+                        }
+                    }
+                    ThemePrefs.KEY_VISIBLE_METRICS,
+                    ThemePrefs.KEY_DETAILED_CORE_USAGE,
+                    ThemePrefs.KEY_CHART_METRIC -> {
+                        visibleMetrics = SidebarMetric.parse(
+                            p.getString(ThemePrefs.KEY_VISIBLE_METRICS, null)
+                        )
+                        detailedCoreUsage = p.getBoolean(
+                            ThemePrefs.KEY_DETAILED_CORE_USAGE,
+                            false
+                        )
+                        chartMetric = ChartMetric.parse(
+                            p.getString(ThemePrefs.KEY_CHART_METRIC, null)
+                        )
+                        mainHandler.post { reapplyVisibleMetrics() }
                     }
                     ThemePrefs.KEY_BACKGROUND_ENABLED,
                     ThemePrefs.KEY_BACKGROUND_OPACITY,
                     ThemePrefs.KEY_BACKGROUND_REVISION -> {
+                        liveBackgroundEnabled = p.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false)
+                        liveBackgroundOpacity = p.getFloat(
+                            ThemePrefs.KEY_BACKGROUND_OPACITY,
+                            ThemePrefs.DEFAULT_BACKGROUND_OPACITY
+                        )
                         mainHandler.post { reapplyBackgrounds() }
                     }
                 }
             }
-            Log.i(TAG, "remote preferences connected: enabled=$themeEnabled")
+            prefsListener = listener
+            prefs.registerOnSharedPreferenceChangeListener(listener)
+            Log.i(
+                TAG,
+                "remote preferences connected: enabled=$themeEnabled " +
+                    "detailedCores=$detailedCoreUsage chart=${chartMetric.key} " +
+                    "metrics=${SidebarMetric.encode(visibleMetrics)}"
+            )
         } catch (t: Throwable) {
             Log.w(TAG, "remote preferences unavailable; module stays enabled by default", t)
         }
@@ -132,10 +196,84 @@ class ThemeEntry : XposedModule() {
         sessions.keys.forEach { root -> applySidebarBackground(root) }
     }
 
+    private fun reapplyVisibleMetrics() {
+        val currentMetrics = visibleMetrics
+        val currentDetailed = detailedCoreUsage
+        val currentChart = chartMetric
+        val ctx = sessions.keys.firstOrNull()?.context
+        FpsRecorder.setActiveChartMetric(ctx, currentChart)
+        sessions.values.forEach { session ->
+            session.updateMetricConfig(currentMetrics, currentDetailed, currentChart)
+        }
+    }
+
+    private fun syncConfigFromProvider(context: Context, pendingRoot: ViewGroup? = null) {
+        val appCtx = context.applicationContext ?: context
+        Thread {
+            try {
+                val bundle = appCtx.contentResolver.call(
+                    PreviewProvider.CONTENT_URI,
+                    PreviewProvider.METHOD_GET_CONFIG,
+                    null,
+                    null
+                ) ?: return@Thread
+
+                val newEnabled = bundle.getBoolean(ThemePrefs.KEY_ENABLED, themeEnabled)
+                val newMetrics = SidebarMetric.parse(bundle.getString(ThemePrefs.KEY_VISIBLE_METRICS))
+                val newDetailed = bundle.getBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, detailedCoreUsage)
+                val newChart = ChartMetric.parse(bundle.getString(ThemePrefs.KEY_CHART_METRIC))
+                val newBgEnabled = bundle.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false)
+                val newBgOpacity = bundle.getFloat(
+                    ThemePrefs.KEY_BACKGROUND_OPACITY,
+                    ThemePrefs.DEFAULT_BACKGROUND_OPACITY
+                )
+                val newBgRev = bundle.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0)
+
+                val bgChanged = liveBackgroundEnabled != newBgEnabled ||
+                    liveBackgroundOpacity != newBgOpacity ||
+                    liveBackgroundRevision != newBgRev
+                val configChanged = themeEnabled != newEnabled ||
+                    visibleMetrics != newMetrics ||
+                    detailedCoreUsage != newDetailed ||
+                    chartMetric != newChart
+
+                themeEnabled = newEnabled
+                visibleMetrics = newMetrics
+                detailedCoreUsage = newDetailed
+                chartMetric = newChart
+                liveBackgroundEnabled = newBgEnabled
+                liveBackgroundOpacity = newBgOpacity
+                liveBackgroundRevision = newBgRev
+                ChartRecorder.setActiveMode(appCtx, newChart)
+
+                mainHandler.post {
+                    if (!newEnabled) {
+                        FpsRecorder.reset(appCtx)
+                    } else {
+                        FpsRecorder.setActiveChartMetric(appCtx, newChart)
+                    }
+                    if (pendingRoot != null && newEnabled && sessions[pendingRoot] == null) {
+                        ensureSession(pendingRoot)
+                    } else {
+                        if (configChanged) {
+                            reapplyVisibleMetrics()
+                        }
+                        if (bgChanged || !newEnabled) {
+                            reapplyBackgrounds()
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                // Provider unavailable (e.g. module app stopped); fall back silently to RemotePreferences.
+            }
+        }.start()
+    }
+
     private fun applySidebarBackground(root: ViewGroup) {
         val prefs = currentPrefs()
-        val backgroundEnabled = themeEnabled &&
-            prefs?.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false) == true
+        val bgEnabled = liveBackgroundEnabled
+            ?: (prefs?.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false) == true)
+        val backgroundEnabled = themeEnabled && bgEnabled
         if (!backgroundEnabled) {
             backgroundGeneration[root] = (backgroundGeneration[root] ?: 0) + 1
             SidebarBackground.clear(root)
@@ -148,10 +286,10 @@ class ThemeEntry : XposedModule() {
         } else {
             ThemePrefs.PORTRAIT_FILE
         }
-        val opacity = prefs.getFloat(
+        val opacity = liveBackgroundOpacity ?: prefs?.getFloat(
             ThemePrefs.KEY_BACKGROUND_OPACITY,
             ThemePrefs.DEFAULT_BACKGROUND_OPACITY
-        )
+        ) ?: ThemePrefs.DEFAULT_BACKGROUND_OPACITY
         val generation = (backgroundGeneration[root] ?: 0) + 1
         backgroundGeneration[root] = generation
 
@@ -159,8 +297,9 @@ class ThemeEntry : XposedModule() {
             val bitmap = loadRemoteBitmap(fileName)
             mainHandler.post {
                 if (backgroundGeneration[root] != generation) return@post
-                val stillEnabled = themeEnabled &&
-                    currentPrefs()?.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false) == true
+                val stillBgEnabled = liveBackgroundEnabled
+                    ?: (currentPrefs()?.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false) == true)
+                val stillEnabled = themeEnabled && stillBgEnabled
                 if (stillEnabled && bitmap != null) {
                     SidebarBackground.apply(root, bitmap, opacity)
                 } else {
@@ -354,19 +493,151 @@ class ThemeEntry : XposedModule() {
             )
             val destroy = dockClass.declaredMethods.firstOrNull {
                 it.name == "onDestroy" && it.parameterCount == 0
-            } ?: return
-            destroy.isAccessible = true
-            hook(destroy)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .setId("hgt-perftheme/dock-destroy")
-                .intercept(XposedInterface.Hooker { chain ->
-                    val result = chain.proceed()
-                    FpsRecorder.reset(chain.thisObject as? Context)
-                    result
-                })
-            Log.i(TAG, "persistent FPS recorder reset hook installed on DockWindowManagerService")
+            }
+            if (destroy != null) {
+                destroy.isAccessible = true
+                hook(destroy)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/dock-destroy")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val result = chain.proceed()
+                        FpsRecorder.reset(chain.thisObject as? Context)
+                        result
+                    })
+                Log.i(TAG, "persistent FPS recorder reset hook installed on DockWindowManagerService")
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "DockWindowManagerService.onDestroy unavailable", t)
+        }
+
+        installDockSessionHooks(loader)
+    }
+
+    /**
+     * DockWindowManagerService stays alive across games (handling global
+     * sidebar, video toolbox, and Game Turbo). Game sessions start and end via
+     * GameBoosterWindowBinder's AIDL enterDockMode/exitDockMode calls rather
+     * than Service.onDestroy(). Hooking them by exact signature stops
+     * background recording and clears the 1-minute curve as soon as the user
+     * exits or restarts a game.
+     */
+    private fun installDockSessionHooks(loader: ClassLoader) {
+        try {
+            val binderClass = Class.forName(
+                "com.miui.gamebooster.service.DockWindowManagerService\$GameBoosterWindowBinder",
+                false,
+                loader
+            )
+            val outerContextField = binderClass.declaredFields.firstOrNull {
+                Context::class.java.isAssignableFrom(it.type)
+            }?.apply { isAccessible = true }
+
+            val intType = Int::class.javaPrimitiveType
+            val boolType = Boolean::class.javaPrimitiveType
+
+            val enterMethod = binderClass.declaredMethods.firstOrNull { m ->
+                Modifier.isPublic(m.modifiers) &&
+                    !m.isSynthetic &&
+                    m.returnType == Void.TYPE &&
+                    m.parameterCount == 5 &&
+                    m.parameterTypes[0] == intType &&
+                    m.parameterTypes[1] == boolType &&
+                    m.parameterTypes[2] == String::class.java &&
+                    m.parameterTypes[3] == String::class.java &&
+                    m.parameterTypes[4] == intType
+            }
+            if (enterMethod != null) {
+                enterMethod.isAccessible = true
+                hook(enterMethod)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/dock-enter")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val dockType = chain.getArg(0) as? Int
+                        val pkg = chain.getArg(2) as? String
+                        val ctx = resolveBinderContext(chain.thisObject, outerContextField)
+                        if (dockType == DOCK_TYPE_GAME) {
+                            if (themeEnabled && ctx != null && pkg != null && GAME_PACKAGE.matches(pkg)) {
+                                mainHandler.post {
+                                    FpsRecorder.setActiveChartMetric(ctx, chartMetric)
+                                    FpsRecorder.onGameContext(ctx, pkg)
+                                    syncConfigFromProvider(ctx)
+                                }
+                            }
+                        } else if (dockType != null) {
+                            mainHandler.post {
+                                FpsRecorder.onGameSessionPause(ctx, "enterDockMode($dockType,$pkg)")
+                            }
+                        }
+                        chain.proceed()
+                    })
+                Log.i(TAG, "game session enter hook installed on GameBoosterWindowBinder.${enterMethod.name}")
+            }
+
+            val exitMethod = binderClass.declaredMethods.firstOrNull { m ->
+                Modifier.isPublic(m.modifiers) &&
+                    !m.isSynthetic &&
+                    m.returnType == Void.TYPE &&
+                    m.parameterCount == 1 &&
+                    m.parameterTypes[0] == intType
+            }
+            if (exitMethod != null) {
+                exitMethod.isAccessible = true
+                hook(exitMethod)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/dock-exit")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val dockType = chain.getArg(0) as? Int
+                        if (dockType == DOCK_TYPE_GAME) {
+                            val ctx = resolveBinderContext(chain.thisObject, outerContextField)
+                            mainHandler.post {
+                                FpsRecorder.onGameSessionPause(ctx, "exitDockMode(1)")
+                            }
+                        }
+                        chain.proceed()
+                    })
+                Log.i(TAG, "game session exit hook installed on GameBoosterWindowBinder.${exitMethod.name}")
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "GameBoosterWindowBinder session hooks unavailable", t)
+        }
+    }
+
+    private fun resolveBinderContext(binder: Any?, field: Field?): Context? {
+        if (binder == null || field == null) return null
+        return runCatching { field.get(binder) as? Context }.getOrNull()
+    }
+
+    /**
+     * Links the stock "智能充电生效中" notification's "关闭" button back to our
+     * direct hardware bypass controller so tapping it turns off smart_chg (1024)
+     * and dismisses the notification even when bypass was enabled manually below
+     * SideRoadChargeManager's automatic SoC threshold.
+     */
+    private fun installBypassNotificationStopHook(loader: ClassLoader) {
+        try {
+            val serviceClass = Class.forName(
+                "com.miui.powercenter.provider.PowerSaveService",
+                false,
+                loader
+            )
+            val onStart = serviceClass.declaredMethods.firstOrNull {
+                it.name == "onStartCommand" && it.parameterCount == 3
+            } ?: return
+            onStart.isAccessible = true
+            hook(onStart)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .setId("hgt-perftheme/bypass-stop-notif")
+                .intercept(XposedInterface.Hooker { chain ->
+                    val intent = chain.getArg(0) as? Intent
+                    val ctx = chain.thisObject as? Context
+                    if (ctx != null && intent?.action == BypassChargeController.ACTION_STOP_BYPASS_SESSION) {
+                        BypassChargeController.onNotificationStopRequested(ctx)
+                    }
+                    chain.proceed()
+                })
+            Log.i(TAG, "bypass notification stop hook installed on PowerSaveService.onStartCommand")
+        } catch (t: Throwable) {
+            Log.w(TAG, "PowerSaveService.onStartCommand hook unavailable", t)
         }
     }
 
@@ -432,13 +703,33 @@ class ThemeEntry : XposedModule() {
     }
 
     private fun ensureSession(root: ViewGroup) {
-        if (!themeEnabled || sessions[root] != null) return
-        val session = PanelTheme(root)
+        if (!themeEnabled) return
+        val existing = sessions[root]
+        if (existing != null) {
+            existing.updateMetricConfig(visibleMetrics, detailedCoreUsage, chartMetric)
+            applySidebarBackground(root)
+            syncConfigFromProvider(root.context)
+            return
+        }
+        currentPrefs()?.let { prefs ->
+            visibleMetrics = SidebarMetric.parse(prefs.getString(ThemePrefs.KEY_VISIBLE_METRICS, null))
+            detailedCoreUsage = prefs.getBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, false)
+            chartMetric = ChartMetric.parse(prefs.getString(ThemePrefs.KEY_CHART_METRIC, null))
+        }
+        FpsRecorder.setActiveChartMetric(root.context, chartMetric)
+        val session = PanelTheme(
+            root = root,
+            initialMetrics = visibleMetrics,
+            initialDetailedCoreUsage = detailedCoreUsage,
+            initialChartMetric = chartMetric,
+            onAttachSync = { syncConfigFromProvider(root.context) }
+        )
         sessions[root] = session
         root.addOnAttachStateChangeListener(session)
         if (root.isAttachedToWindow) {
             session.onViewAttachedToWindow(root)
         }
+        syncConfigFromProvider(root.context)
         root.addOnLayoutChangeListener { v, l, t, r, b, _, _, _, _ ->
             if (r - l > 0 && b - t > 0) {
                 schedulePreviewCapture(v as ViewGroup, 350L)
@@ -543,6 +834,7 @@ class ThemeEntry : XposedModule() {
     companion object {
         const val TAG = "HGT-PerfTheme"
         const val TARGET_PACKAGE = "com.miui.securitycenter"
+        const val DOCK_TYPE_GAME = 1
         const val CONTENT_CLASS = "com.miui.gamebooster.windowmanager.newbox.GameToolboxMainView"
         const val PERFORMANCE_PANEL_CLASS =
             "com.miui.gamebooster.windowmanager.newbox.newpanel.PerformancePanelViewNew"

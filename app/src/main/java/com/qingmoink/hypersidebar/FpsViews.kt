@@ -14,19 +14,21 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 /**
- * The new FPS block:
+ * The top 1-minute curve card:
  *
  *   ┌──────────────────────────────────────────┐
  *   │ 帧率 120 FPS   ┌──────────────────────┐  │
- *   │                 │  1min FPS history    │  │
+ *   │                 │  1min rolling chart  │  │
  *   │                 └──────────────────────┘  │
  *   └──────────────────────────────────────────┘
  *
- * The outer rounded card replaces the stock circular FPS gauge. The native
- * tv_fps TextView is moved into this card so the host keeps updating the
- * number without any extra polling.
+ * Keeps the native tv_fps TextView attached in place so the host continues
+ * updating FPS without interruption, while allowing the user to switch the
+ * displayed metric and 1-minute curve to SoC temp, battery temp, charging
+ * power, fan RPM, or network Ping.
  */
 internal class FpsCardView(
     context: Context,
@@ -35,7 +37,11 @@ internal class FpsCardView(
 ) : LinearLayout(context) {
     val chart: FpsChartView = FpsChartView(context)
     val numberView: TextView
+    private val labelView: TextView
+    private val customNumberView: TextView
+    private val suffixView: TextView
     private val density = context.resources.displayMetrics.density
+    private var currentMode: ChartMetric = ChartMetric.FPS
 
     init {
         orientation = LinearLayout.HORIZONTAL
@@ -59,6 +65,8 @@ internal class FpsCardView(
             includeFontPadding = false
             maxLines = 1
         }
+        labelView = label
+
         val number = nativeFps ?: TextView(context).apply {
             text = "—"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 32f)
@@ -85,6 +93,26 @@ internal class FpsCardView(
             }
         }
         numberView = number
+
+        customNumberView = TextView(context).apply {
+            text = "—"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+            setTextColor(typography.valueColor)
+            setTypeface(typography.valueTypeface)
+            includeFontPadding = false
+            maxLines = 1
+            isSingleLine = true
+            fontFeatureSettings = "tnum"
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginStart = dp(4)
+            }
+        }
+
         val suffix = TextView(context).apply {
             text = "FPS"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
@@ -99,8 +127,11 @@ internal class FpsCardView(
                 marginStart = dp(3)
             }
         }
+        suffixView = suffix
+
         left.addView(label)
         left.addView(number)
+        left.addView(customNumberView)
         left.addView(suffix)
 
         addView(
@@ -118,6 +149,54 @@ internal class FpsCardView(
         )
     }
 
+    fun setMode(mode: ChartMetric) {
+        currentMode = mode
+        labelView.text = when (mode) {
+            ChartMetric.FPS -> "帧率"
+            ChartMetric.SOC_TEMP -> "SoC"
+            ChartMetric.BATTERY_TEMP -> "电池"
+            ChartMetric.CHARGE_POWER -> "功率"
+            ChartMetric.FAN_RPM -> "风扇"
+            ChartMetric.PING -> "Ping"
+        }
+        suffixView.text = when (mode) {
+            ChartMetric.FPS -> "FPS"
+            ChartMetric.SOC_TEMP, ChartMetric.BATTERY_TEMP -> "°C"
+            ChartMetric.CHARGE_POWER -> "W"
+            ChartMetric.FAN_RPM -> "RPM"
+            ChartMetric.PING -> "ms"
+        }
+        val isFps = mode == ChartMetric.FPS
+        numberView.visibility = if (isFps) View.VISIBLE else View.GONE
+        customNumberView.visibility = if (isFps) View.GONE else View.VISIBLE
+        if (isFps) {
+            suffixView.visibility = View.VISIBLE
+        } else {
+            setCustomValue(null)
+        }
+        chart.setMode(mode)
+    }
+
+    fun setCustomValue(text: String?) {
+        if (currentMode == ChartMetric.FPS) return
+        if (text == null) {
+            customNumberView.text = "—"
+            customNumberView.alpha = 0.55f
+            customNumberView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
+            suffixView.visibility = View.GONE
+        } else {
+            customNumberView.text = text
+            customNumberView.alpha = 1f
+            val sp = when {
+                text.length >= 5 -> 21f
+                text.length >= 4 -> 26f
+                else -> 30f
+            }
+            customNumberView.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+            suffixView.visibility = View.VISIBLE
+        }
+    }
+
     private fun dp(value: Int): Int =
         (value * density + 0.5f).toInt()
 
@@ -128,7 +207,7 @@ internal class FpsCardView(
 }
 
 /**
- * A compact 1-minute rolling FPS chart. Samples are pushed once per second by
+ * A compact 1-minute rolling chart. Samples are pushed once per second by
  * PanelTheme; the latest sample is anchored to the right edge.
  */
 internal class FpsChartView(context: Context) : View(context) {
@@ -167,12 +246,19 @@ internal class FpsChartView(context: Context) : View(context) {
     }
     private var samples: List<Float> = emptyList()
     private var performancePalette = true
+    private var mode: ChartMetric = ChartMetric.FPS
     private val box = RectF()
     private val path = Path()
     private val areaPath = Path()
 
     init {
         setWillNotDraw(false)
+    }
+
+    fun setMode(newMode: ChartMetric) {
+        if (mode == newMode) return
+        mode = newMode
+        invalidate()
     }
 
     fun setSamples(values: List<Float>) {
@@ -209,6 +295,72 @@ internal class FpsChartView(context: Context) : View(context) {
         updateAreaShader()
     }
 
+    private fun computeScale(): Pair<Float, Float> {
+        var maxSample = Float.NEGATIVE_INFINITY
+        var minSample = Float.POSITIVE_INFINITY
+        for (sample in samples) {
+            if (sample > maxSample) maxSample = sample
+            if (sample < minSample) minSample = sample
+        }
+        val safeMax = if (maxSample.isFinite()) maxSample else 0f
+        val safeMin = if (minSample.isFinite()) minSample else 0f
+        return when (mode) {
+            ChartMetric.FPS -> {
+                val max = (ceil(maxOf(60f, safeMax) / 30.0) * 30.0).toFloat()
+                0f to max
+            }
+            ChartMetric.SOC_TEMP -> {
+                val max = (ceil(maxOf(70f, safeMax) / 10.0) * 10.0).toFloat()
+                20f to max
+            }
+            ChartMetric.BATTERY_TEMP -> {
+                val max = (ceil(maxOf(50f, safeMax) / 10.0) * 10.0).toFloat()
+                20f to max
+            }
+            ChartMetric.CHARGE_POWER -> {
+                val hasNeg = safeMin < -0.05f
+                val hasPos = safeMax > 0.05f
+                when {
+                    hasNeg && hasPos -> {
+                        val min = -(ceil(maxOf(5f, -safeMin) / 5.0) * 5.0).toFloat()
+                        val max = (ceil(maxOf(10f, safeMax) / 10.0) * 10.0).toFloat()
+                        min to max
+                    }
+                    hasNeg -> {
+                        val min = -(ceil(maxOf(10f, -safeMin) / 5.0) * 5.0).toFloat()
+                        min to 0f
+                    }
+                    else -> {
+                        val max = (ceil(maxOf(20f, safeMax) / 10.0) * 10.0).toFloat()
+                        0f to max
+                    }
+                }
+            }
+            ChartMetric.FAN_RPM -> {
+                val max = (ceil(maxOf(6000f, safeMax) / 5000.0) * 5000.0).toFloat()
+                0f to max
+            }
+            ChartMetric.PING -> {
+                val max = (ceil(maxOf(100f, safeMax) / 50.0) * 50.0).toFloat()
+                0f to max
+            }
+        }
+    }
+
+    private fun formatAxisValue(value: Float): String {
+        return if (mode == ChartMetric.FAN_RPM && value >= 1000f) {
+            val k = value / 1000f
+            val rounded = (k * 10f).roundToInt() / 10f
+            if (rounded == rounded.toInt().toFloat()) {
+                "${rounded.toInt()}k"
+            } else {
+                "${rounded}k"
+            }
+        } else {
+            "${value.roundToInt()}"
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
@@ -225,11 +377,8 @@ internal class FpsChartView(context: Context) : View(context) {
         val bottom = h - 8f * density
         if (right <= left || bottom <= top) return
 
-        var maxFps = 0f
-        for (sample in samples) {
-            if (sample > maxFps) maxFps = sample
-        }
-        val scale = (ceil(maxOf(60f, maxFps) / 30.0) * 30.0).toFloat()
+        val (minScale, maxScale) = computeScale()
+        val span = (maxScale - minScale).coerceAtLeast(1f)
 
         // 1/3 and 2/3 grid lines, plus the top/bottom bounds.
         for (i in 1..2) {
@@ -238,6 +387,10 @@ internal class FpsChartView(context: Context) : View(context) {
         }
         canvas.drawLine(left, top, right, top, gridPaint)
         canvas.drawLine(left, bottom, right, bottom, gridPaint)
+        if (minScale < 0f && maxScale > 0f) {
+            val zeroY = bottom - ((0f - minScale) / span) * (bottom - top)
+            canvas.drawLine(left, zeroY, right, zeroY, borderPaint)
+        }
 
         if (samples.isNotEmpty()) {
             val step = (right - left) / 59f
@@ -247,7 +400,7 @@ internal class FpsChartView(context: Context) : View(context) {
             areaPath.reset()
             for (i in 0 until count) {
                 val x = startX + i * step
-                val ratio = (samples[i] / scale).coerceIn(0f, 1f)
+                val ratio = ((samples[i] - minScale) / span).coerceIn(0f, 1f)
                 val y = bottom - ratio * (bottom - top)
                 if (i == 0) {
                     path.moveTo(x, y)
@@ -273,16 +426,17 @@ internal class FpsChartView(context: Context) : View(context) {
                 canvas.drawPath(areaPath, areaPaint)
                 canvas.drawPath(path, linePaint)
             }
-            val lastY = bottom - (samples.last() / scale).coerceIn(0f, 1f) * (bottom - top)
+            val lastY = bottom - ((samples.last() - minScale) / span).coerceIn(0f, 1f) * (bottom - top)
             canvas.drawCircle(right, lastY, 2.2f * density, linePaint)
             canvas.restoreToCount(save)
         }
 
         // Small scale labels make the chart readable at a glance.
         val text = axisPaint.textSize
-        canvas.drawText("${scale.toInt()}", 6f * density, top + text, axisPaint)
-        canvas.drawText("${(scale / 2f).toInt()}", 6f * density, (top + bottom) / 2f + text / 2f, axisPaint)
-        canvas.drawText("0", 6f * density, bottom, axisPaint)
+        val midScale = (minScale + maxScale) / 2f
+        canvas.drawText(formatAxisValue(maxScale), 6f * density, top + text, axisPaint)
+        canvas.drawText(formatAxisValue(midScale), 6f * density, (top + bottom) / 2f + text / 2f, axisPaint)
+        canvas.drawText(formatAxisValue(minScale), 6f * density, bottom, axisPaint)
         canvas.drawText("1min", right, top + labelPaint.textSize, labelPaint)
     }
 }
