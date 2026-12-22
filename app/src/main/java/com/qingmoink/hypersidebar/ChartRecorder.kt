@@ -41,6 +41,7 @@ internal object ChartRecorder {
     private var gameSessionActive: Boolean = false
 
     private var bgTask: ScheduledFuture<*>? = null
+    private var bgTaskMode: ChartMetric? = null
 
     private val executor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "hgt-chart-recorder").apply { isDaemon = true }
@@ -93,7 +94,6 @@ internal object ChartRecorder {
         synchronized(lock) {
             stopBackgroundTickerLocked()
             gameSessionActive = false
-            panelVisible = false
         }
     }
 
@@ -224,12 +224,19 @@ internal object ChartRecorder {
         val shouldRun = gameSessionActive && !panelVisible && activeMode != ChartMetric.FPS && appContext != null
         if (shouldRun) {
             if (bgTask == null) {
+                bgTaskMode = activeMode
                 bgTask = executor.scheduleWithFixedDelay(
                     { sampleOnceInBackground() },
                     0L,
                     1000L,
                     TimeUnit.MILLISECONDS
                 )
+            } else {
+                val prevMode = bgTaskMode
+                bgTaskMode = activeMode
+                if (prevMode == ChartMetric.FAN_RPM && activeMode != ChartMetric.FAN_RPM && !panelVisible) {
+                    Telemetry.releaseFanSensor()
+                }
             }
         } else {
             stopBackgroundTickerLocked()
@@ -237,8 +244,13 @@ internal object ChartRecorder {
     }
 
     private fun stopBackgroundTickerLocked() {
+        val hadFanBgTask = bgTask != null && bgTaskMode == ChartMetric.FAN_RPM
         bgTask?.cancel(false)
         bgTask = null
+        bgTaskMode = null
+        if (hadFanBgTask && !panelVisible) {
+            Telemetry.releaseFanSensor()
+        }
     }
 
     private fun sampleOnceInBackground() {
@@ -263,7 +275,7 @@ internal object ChartRecorder {
                     needPower = false,
                     needSignedPower = true
                 ).signedPowerWatts
-                ChartMetric.FAN_RPM -> Telemetry.readFan()?.rpm?.toDouble()
+                ChartMetric.FAN_RPM -> Telemetry.readFan(ctx)?.rpm?.toDouble()
                 ChartMetric.PING -> Telemetry.readPingMs()
             }
             if (value != null && value.isFinite()) {

@@ -79,6 +79,34 @@ class PreviewProvider : ContentProvider() {
                 ThemePrefs.KEY_BACKGROUND_REVISION,
                 prefs.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0)
             )
+            if (prefs.contains(ThemePrefs.KEY_PORTRAIT_SET)) {
+                putBoolean(
+                    ThemePrefs.KEY_PORTRAIT_SET,
+                    prefs.getBoolean(ThemePrefs.KEY_PORTRAIT_SET, false)
+                )
+            }
+            if (prefs.contains(ThemePrefs.KEY_LANDSCAPE_SET)) {
+                putBoolean(
+                    ThemePrefs.KEY_LANDSCAPE_SET,
+                    prefs.getBoolean(ThemePrefs.KEY_LANDSCAPE_SET, false)
+                )
+            }
+            putString(
+                ThemePrefs.KEY_PORTRAIT_TYPE,
+                prefs.getString(ThemePrefs.KEY_PORTRAIT_TYPE, BackgroundMediaType.IMAGE.key)
+            )
+            putString(
+                ThemePrefs.KEY_LANDSCAPE_TYPE,
+                prefs.getString(ThemePrefs.KEY_LANDSCAPE_TYPE, BackgroundMediaType.IMAGE.key)
+            )
+            putString(
+                ThemePrefs.KEY_PORTRAIT_VIDEO_CROP,
+                prefs.getString(ThemePrefs.KEY_PORTRAIT_VIDEO_CROP, VideoCropRect.DEFAULT.encode())
+            )
+            putString(
+                ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP,
+                prefs.getString(ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP, VideoCropRect.DEFAULT.encode())
+            )
         }
     }
 

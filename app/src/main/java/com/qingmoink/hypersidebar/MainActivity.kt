@@ -6,14 +6,20 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.media.MediaPlayer
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.Surface
+import android.view.TextureView
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
@@ -59,6 +65,7 @@ import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -92,6 +99,8 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.viewinterop.AndroidView
+import java.io.File
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -363,14 +372,27 @@ private fun PerfThemeApp(
     val cropLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val path = result.data?.getStringExtra(CropActivity.EXTRA_PATH)
+        val data = result.data
+        val path = data?.getStringExtra(CropActivity.EXTRA_PATH)
         val kind = pendingKind
         if (result.resultCode == Activity.RESULT_OK && path != null && kind != null) {
-            scope.launch { controller.importCropped(kind, path) }
+            val isVideo = data.getBooleanExtra(CropActivity.EXTRA_IS_VIDEO, false)
+            if (isVideo) {
+                val videoPath = data.getStringExtra(CropActivity.EXTRA_VIDEO_PATH)
+                val cropRect = VideoCropRect.parse(data.getStringExtra(CropActivity.EXTRA_VIDEO_CROP))
+                if (videoPath != null) {
+                    scope.launch {
+                        controller.importCroppedVideo(kind, path, videoPath, cropRect)
+                    }
+                }
+            } else {
+                scope.launch { controller.importCropped(kind, path) }
+            }
         }
     }
 
     fun launchCrop(uri: android.net.Uri, kind: BackgroundKind, aspectRatio: Float) {
+        val isVideo = context.contentResolver.getType(uri)?.startsWith("video/") == true
         pendingKind = kind
         cropLauncher.launch(
             Intent(context, CropActivity::class.java)
@@ -378,11 +400,12 @@ private fun PerfThemeApp(
                 .putExtra(CropActivity.EXTRA_KIND, kind.name)
                 .putExtra(CropActivity.EXTRA_ASPECT, aspectRatio)
                 .putExtra(CropActivity.EXTRA_REAL_SIZE, controller.capturedSizeLabel(kind))
+                .putExtra(CropActivity.EXTRA_IS_VIDEO, isVideo)
         )
     }
 
     val pickPortrait = rememberLauncherForActivityResult(
-        ActivityResultContracts.GetContent()
+        ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
             launchCrop(
@@ -394,7 +417,7 @@ private fun PerfThemeApp(
         }
     }
     val pickLandscape = rememberLauncherForActivityResult(
-        ActivityResultContracts.GetContent()
+        ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
             launchCrop(
@@ -524,8 +547,16 @@ private fun PerfThemeApp(
                 controller = controller,
                 cardColors = cardColors,
                 onBack = { activeSubPage = SubPage.Customization },
-                onPickPortrait = { pickPortrait.launch("image/*") },
-                onPickLandscape = { pickLandscape.launch("image/*") }
+                onPickPortrait = {
+                    pickPortrait.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                    )
+                },
+                onPickLandscape = {
+                    pickLandscape.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                    )
+                }
             )
             SubPage.None -> {
     val darkUi = LocalPerfDark.current
@@ -1951,7 +1982,7 @@ private fun BackgroundSettingsPage(
     onPickLandscape: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val canEdit = controller.service != null
+    val canEdit = controller.service != null && !controller.busy
     val scrollBehavior = MiuixScrollBehavior()
     val darkUi = LocalPerfDark.current
     val topBackdrop = rememberBarBackdrop(LocalBarBlurEnabled.current)
@@ -2027,39 +2058,55 @@ private fun BackgroundSettingsPage(
                             modifier = Modifier.fillMaxWidth(),
                             title = tr("不透明度", "Opacity"),
                             summary = "${(controller.backgroundOpacity * 100).roundToInt()}%",
-                            enabled = canEdit,
+                            enabled = controller.service != null,
                             valueRange = 0f..1f
                         )
                     }
                     Spacer(Modifier.height(12.dp))
                     Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        val portraitStatus = when {
+                            !controller.hasPortrait -> tr("未设置", "Not set")
+                            controller.portraitMediaType == BackgroundMediaType.VIDEO ->
+                                tr("已设置（视频）", "Set (Video)")
+                            else -> tr("已设置（图片）", "Set (Image)")
+                        }
+                        val landscapeStatus = when {
+                            !controller.hasLandscape -> tr("未设置", "Not set")
+                            controller.landscapeMediaType == BackgroundMediaType.VIDEO ->
+                                tr("已设置（视频）", "Set (Video)")
+                            else -> tr("已设置（图片）", "Set (Image)")
+                        }
                         ArrowPreference(
-                            title = tr("竖屏侧边栏图片", "Portrait sidebar image"),
+                            title = tr("竖屏侧边栏背景", "Portrait sidebar background"),
                             summary = (
                                 controller.capturedSizeLabel(BackgroundKind.PORTRAIT)
                                     ?.let { tr("真实 $it · ", "Real $it · ") }
                                     ?: tr("未抓取真实尺寸 · ", "Real size not captured · ")
-                                ) + if (controller.hasPortrait) {
-                                    tr("已设置", "Set")
-                                } else {
-                                    tr("未设置", "Not set")
-                                },
-                            startAction = { BackgroundThumb(controller.portraitPreview) },
+                                ) + portraitStatus,
+                            startAction = {
+                                BackgroundThumb(
+                                    preview = controller.portraitPreview,
+                                    isVideo = controller.hasPortrait &&
+                                        controller.portraitMediaType == BackgroundMediaType.VIDEO
+                                )
+                            },
                             onClick = onPickPortrait,
                             enabled = canEdit
                         )
                         ArrowPreference(
-                            title = tr("横屏侧边栏图片", "Landscape sidebar image"),
+                            title = tr("横屏侧边栏背景", "Landscape sidebar background"),
                             summary = (
                                 controller.capturedSizeLabel(BackgroundKind.LANDSCAPE)
                                     ?.let { tr("真实 $it · ", "Real $it · ") }
                                     ?: tr("未抓取真实尺寸 · ", "Real size not captured · ")
-                                ) + if (controller.hasLandscape) {
-                                    tr("已设置", "Set")
-                                } else {
-                                    tr("未设置", "Not set")
-                                },
-                            startAction = { BackgroundThumb(controller.landscapePreview) },
+                                ) + landscapeStatus,
+                            startAction = {
+                                BackgroundThumb(
+                                    preview = controller.landscapePreview,
+                                    isVideo = controller.hasLandscape &&
+                                        controller.landscapeMediaType == BackgroundMediaType.VIDEO
+                                )
+                            },
                             onClick = onPickLandscape,
                             enabled = canEdit
                         )
@@ -2086,8 +2133,8 @@ private fun BackgroundSettingsPage(
                     }
                     Text(
                         text = tr(
-                            "裁切比例跟随抓取到的真实侧边栏宽高比；未抓到对应方向时暂用默认比例。",
-                            "The crop ratio follows the captured real sidebar ratio; if that orientation is not captured, the default ratio is used."
+                            "支持图片与视频，裁切比例跟随抓取到的真实侧边栏宽高比；未抓到对应方向时暂用默认比例。",
+                            "Supports images and videos. The crop ratio follows the captured real sidebar ratio; if that orientation is not captured, the default ratio is used."
                         ),
                         fontSize = 12.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -2173,6 +2220,25 @@ private fun BackgroundPreviewCard(
                 } else {
                     controller.hasPortrait
                 }
+                val mediaType = if (targetLandscape) {
+                    controller.landscapeMediaType
+                } else {
+                    controller.portraitMediaType
+                }
+                val videoFile = if (targetLandscape) {
+                    controller.landscapeVideoFile
+                } else {
+                    controller.portraitVideoFile
+                }
+                val videoCrop = if (targetLandscape) {
+                    controller.landscapeVideoCrop
+                } else {
+                    controller.portraitVideoCrop
+                }
+                val isVideo = hasImage &&
+                    mediaType == BackgroundMediaType.VIDEO &&
+                    videoFile != null &&
+                    videoFile.isFile
                 val captured = if (targetLandscape) {
                     controller.capturedLandscape
                 } else {
@@ -2230,7 +2296,16 @@ private fun BackgroundPreviewCard(
                                 )
                             )
                     ) {
-                        if (hasImage && preview != null) {
+                        if (isVideo) {
+                            LoopingVideoPreview(
+                                videoFile = videoFile!!,
+                                poster = preview,
+                                opacity = controller.backgroundOpacity,
+                                cropRect = videoCrop,
+                                revision = controller.backgroundRevision,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else if (hasImage && preview != null) {
                             Image(
                                 bitmap = preview.asImageBitmap(),
                                 contentDescription = tr("自定义背景效果预览", "Custom background preview"),
@@ -2288,7 +2363,8 @@ private fun BackgroundPreviewCard(
                         )
                     }
                     val backgroundText = when {
-                        hasImage -> tr("自定义背景", "Custom background")
+                        isVideo -> tr("自定义视频背景", "Custom video background")
+                        hasImage -> tr("自定义图片背景", "Custom image background")
                         defaultCaptured != null -> tr("真实默认背景", "Real default background")
                         else -> tr("默认背景", "Default background")
                     }
@@ -3300,7 +3376,159 @@ private fun PreviewMode(
 }
 
 @Composable
-private fun BackgroundThumb(preview: android.graphics.Bitmap?) {
+private fun LoopingVideoPreview(
+    videoFile: File,
+    poster: android.graphics.Bitmap?,
+    opacity: Float,
+    cropRect: VideoCropRect,
+    revision: Int,
+    modifier: Modifier = Modifier
+) {
+    var firstFrameReady by remember(videoFile.absolutePath, revision) { mutableStateOf(false) }
+    val playerHolder = remember(videoFile.absolutePath, revision) {
+        object {
+            var player: MediaPlayer? = null
+            var surface: Surface? = null
+            var videoWidth: Int = 0
+            var videoHeight: Int = 0
+            var started: Boolean = false
+            var released: Boolean = false
+
+            fun release() {
+                if (released) return
+                released = true
+                player?.let { mp ->
+                    runCatching { if (mp.isPlaying) mp.stop() }
+                    runCatching { mp.reset() }
+                    runCatching { mp.release() }
+                }
+                player = null
+                runCatching { surface?.release() }
+                surface = null
+            }
+        }
+    }
+
+    DisposableEffect(videoFile.absolutePath, revision) {
+        onDispose { playerHolder.release() }
+    }
+
+    Box(modifier = modifier) {
+        if (!firstFrameReady && poster != null) {
+            Image(
+                bitmap = poster.asImageBitmap(),
+                contentDescription = tr("视频背景封面预览", "Video background poster preview"),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(opacity),
+                contentScale = ContentScale.Crop
+            )
+        }
+        androidx.compose.runtime.key(videoFile.absolutePath, revision) {
+            AndroidView(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(if (firstFrameReady) opacity else 0f),
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        isOpaque = false
+                        fun updateTransform(viewW: Int, viewH: Int) {
+                            val vw = playerHolder.videoWidth
+                            val vh = playerHolder.videoHeight
+                            if (viewW <= 0 || viewH <= 0 || vw <= 0 || vh <= 0) return
+                            setTransform(cropRect.buildTextureMatrix(viewW, viewH, vw, vh))
+                        }
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(
+                                surfaceTexture: SurfaceTexture,
+                                width: Int,
+                                height: Int
+                            ) {
+                                if (playerHolder.released || !videoFile.isFile) return
+                                val surface = Surface(surfaceTexture)
+                                playerHolder.surface = surface
+                                val mp = MediaPlayer()
+                                playerHolder.player = mp
+                                try {
+                                    mp.setSurface(surface)
+                                    mp.setDataSource(videoFile.absolutePath)
+                                    mp.isLooping = true
+                                    mp.setVolume(0f, 0f)
+                                    mp.setOnVideoSizeChangedListener { _, vw, vh ->
+                                        playerHolder.videoWidth = vw
+                                        playerHolder.videoHeight = vh
+                                        updateTransform(
+                                            this@apply.width.takeIf { it > 0 } ?: width,
+                                            this@apply.height.takeIf { it > 0 } ?: height
+                                        )
+                                    }
+                                    mp.setOnInfoListener { _, what, _ ->
+                                        if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                                            firstFrameReady = true
+                                        }
+                                        false
+                                    }
+                                    mp.setOnPreparedListener { p ->
+                                        if (playerHolder.released) {
+                                            runCatching { p.release() }
+                                            return@setOnPreparedListener
+                                        }
+                                        playerHolder.videoWidth = p.videoWidth
+                                        playerHolder.videoHeight = p.videoHeight
+                                        updateTransform(
+                                            this@apply.width.takeIf { it > 0 } ?: width,
+                                            this@apply.height.takeIf { it > 0 } ?: height
+                                        )
+                                        playerHolder.started = true
+                                        runCatching { p.start() }
+                                    }
+                                    mp.setOnErrorListener { _, _, _ -> true }
+                                    mp.prepareAsync()
+                                } catch (_: Throwable) {
+                                    playerHolder.release()
+                                }
+                            }
+
+                            override fun onSurfaceTextureSizeChanged(
+                                surfaceTexture: SurfaceTexture,
+                                width: Int,
+                                height: Int
+                            ) {
+                                updateTransform(width, height)
+                            }
+
+                            override fun onSurfaceTextureDestroyed(
+                                surfaceTexture: SurfaceTexture
+                            ): Boolean {
+                                playerHolder.release()
+                                return true
+                            }
+
+                            override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) {
+                                if (playerHolder.started && !firstFrameReady) {
+                                    firstFrameReady = true
+                                }
+                            }
+                        }
+                    }
+                },
+                update = { tv ->
+                    val vw = playerHolder.videoWidth
+                    val vh = playerHolder.videoHeight
+                    if (tv.width > 0 && tv.height > 0 && vw > 0 && vh > 0) {
+                        tv.setTransform(cropRect.buildTextureMatrix(tv.width, tv.height, vw, vh))
+                    }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun BackgroundThumb(
+    preview: android.graphics.Bitmap?,
+    isVideo: Boolean = false
+) {
     Box(
         modifier = Modifier
             .padding(end = 6.dp)
@@ -3323,6 +3551,26 @@ private fun BackgroundThumb(preview: android.graphics.Bitmap?) {
                 tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 modifier = Modifier.size(18.dp)
             )
+        }
+        if (isVideo) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.58f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.size(8.dp)) {
+                    val path = Path().apply {
+                        moveTo(size.width * 0.22f, size.height * 0.12f)
+                        lineTo(size.width * 0.88f, size.height * 0.5f)
+                        lineTo(size.width * 0.22f, size.height * 0.88f)
+                        close()
+                    }
+                    drawPath(path = path, color = Color.White)
+                }
+            }
         }
     }
 }

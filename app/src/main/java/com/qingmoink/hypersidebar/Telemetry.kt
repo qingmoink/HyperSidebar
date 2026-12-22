@@ -3,7 +3,13 @@ package com.qingmoink.hypersidebar
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.BatteryManager
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import java.io.File
@@ -11,7 +17,10 @@ import java.lang.reflect.Method
 import java.math.BigInteger
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 internal data class FanState(
     val rpm: Int?,
@@ -53,6 +62,16 @@ internal object Telemetry {
     private const val FAN_LEVEL_MAX = 4
     private const val FAN_PROBE_MAX_ATTEMPTS = 3
     private const val FAN_PROBE_RETRY_DELAY_MS = 2_000L
+    // Xiaomi built-in cooling fan optical tachometer sensor (sip1328 back sync stream).
+    // Used as an on-demand fallback when kernel real_speed returns invalid sentinel (e.g. 2)
+    // while the fan is running.
+    private const val XIAOMI_FAN_SYNC_SENSOR_TYPE = 33_171_234
+    private const val XIAOMI_FAN_SYNC_SENSOR_STRING_TYPE = "xiaomi.sensor.back_sync"
+    private const val FAN_SENSOR_SAMPLING_PERIOD_US = 200_000
+    private const val FAN_SENSOR_FIRST_SAMPLE_WAIT_MS = 350L
+    private const val FAN_SENSOR_STALE_MS = 3_000L
+    private const val FAN_SENSOR_DROPOUT_GRACE_MS = 1_600L
+    private const val FAN_SENSOR_IDLE_TIMEOUT_MS = 3_500L
     private val percentRegex = Regex("""[0-9]{1,3}(?:\.[0-9]{1,3})?\s*%?""")
     private val intervalRegex = Regex("""([0-9]{1,20})\s+([0-9]{1,20})""")
     private val numberRegex = Regex("""-?[0-9]+(?:\.[0-9]+)?""")
@@ -60,7 +79,7 @@ internal object Telemetry {
 
     private sealed class FanSource {
         data class ImiCharge(val instance: Any, val getPathMethod: Method) : FanSource()
-        data class Sysfs(val rpmFile: File, val levelFile: File?) : FanSource()
+        data class Sysfs(val rpmFile: File, val levelFile: File?, val pwmDutyFile: File?) : FanSource()
         data object None : FanSource()
     }
 
@@ -90,6 +109,50 @@ internal object Telemetry {
 
     @Volatile
     private var loggedZeroRpmWhileActive: Boolean = false
+
+    private val fanSensorLock = Any()
+    @Volatile
+    private var fanSensorProbed: Boolean = false
+    @Volatile
+    private var fanSensorManager: SensorManager? = null
+    @Volatile
+    private var fanSensor: Sensor? = null
+    @Volatile
+    private var fanSensorRegistered: Boolean = false
+    @Volatile
+    private var lastFanSensorRpm: Int = 0
+    @Volatile
+    private var lastFanSensorEventAt: Long = 0L
+    @Volatile
+    private var lastFanSensorValidRpm: Int = 0
+    @Volatile
+    private var lastFanSensorValidAt: Long = 0L
+    @Volatile
+    private var pendingFanSensorLatch: CountDownLatch? = null
+    @Volatile
+    private var loggedFanSensorActive: Boolean = false
+    private val fanSensorHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val fanSensorIdleUnregister = Runnable { releaseFanSensor() }
+    private val fanSensorListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent?) {
+            val raw = event?.values?.firstOrNull() ?: return
+            val now = SystemClock.elapsedRealtime()
+            val rpm = (if (raw.isFinite() && raw >= 0f) raw.roundToInt() else 0)
+                .coerceIn(0, FAN_MAX_SANE_RPM)
+            lastFanSensorRpm = rpm
+            lastFanSensorEventAt = now
+            if (rpm >= FAN_MIN_RUNNING_RPM) {
+                lastFanSensorValidRpm = rpm
+                lastFanSensorValidAt = now
+                pendingFanSensorLatch?.let { latch ->
+                    pendingFanSensorLatch = null
+                    latch.countDown()
+                }
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
 
     @Volatile
     private var cachedGpuNode: GpuNode? = null
@@ -197,6 +260,12 @@ internal object Telemetry {
         "speed",
         "fan1_input",
         "fan_input"
+    )
+
+    private val fanPwmDutyNodes = listOf(
+        "/sys/devices/platform/soc/soc:xiaomi_fan/pwm_duty",
+        "/sys/devices/platform/odm/odm:xiaomi_fan/pwm_duty",
+        "/sys/class/xm_power/hw_monitor/pwm_fan/pwm_duty"
     )
 
     private val fanLevelFileNames = listOf(
@@ -319,35 +388,76 @@ internal object Telemetry {
      * The source is probed once per process:
      * 1. Xiaomi's IMiCharge service (cached reflection Method);
      * 2. Sysfs fan/hwmon/cooling_device nodes (one-time fallback discovery);
-     * 3. Permanently disabled (FanSource.None) on devices without fan hardware,
+     * 3. On-demand Xiaomi optical tachometer sensor (`xiaomi.sensor.back_sync`, type 33171234)
+     *    ONLY when sysfs/IMiCharge returns an invalid/low reading while the fan is active,
+     *    with automatic idle unregistration so there is zero background overhead;
+     * 4. Permanently disabled on devices without fan hardware or optical sensor,
      *    incurring zero IPC, reflection, or file I/O on subsequent polls.
      */
-    fun readFan(): FanState? {
+    fun readFan(context: Context? = null): FanState? {
         return when (val source = resolveFanSource()) {
-            null, FanSource.None -> null
-            is FanSource.ImiCharge -> readFanFromImiChargeWithFallback(source)
+            null -> null
+            FanSource.None -> readFanFromOpticalSensorIfAvailable(context, targetLevel = null)
+            is FanSource.ImiCharge -> readFanFromImiChargeWithFallback(source, context)
             is FanSource.Sysfs -> {
-                val rpm = parseRunningFanRpm(readFileTextIfExists(source.rpmFile)) ?: return null
+                val rawText = readFileTextIfExists(source.rpmFile)
+                val rpm = parseRunningFanRpm(rawText)
                 val level = source.levelFile?.let { parseFanLevel(readFileTextIfExists(it)) }
-                FanState(rpm = rpm, targetLevel = level, source = source.rpmFile.path)
+                if (rpm != null) {
+                    releaseFanSensor()
+                    return FanState(rpm = rpm, targetLevel = level, source = source.rpmFile.path)
+                }
+                val pwmDuty = source.pwmDutyFile?.let { parseNonNegativeInt(readFileTextIfExists(it)) }
+                val rawValue = parseNonNegativeFanRpm(rawText)
+                if (shouldQueryOpticalFanSensor(level, pwmDuty, rawValue)) {
+                    readFanFromOpticalSensorIfAvailable(context, level)?.let { return it }
+                } else {
+                    releaseFanSensor()
+                }
+                null
             }
         }
     }
 
-    private fun readFanFromImiChargeWithFallback(source: FanSource.ImiCharge): FanState? {
+    /**
+     * Immediately unregisters the on-demand optical fan tachometer sensor listener
+     * when fan telemetry is no longer being displayed or recorded.
+     */
+    fun releaseFanSensor() {
+        if (!fanSensorRegistered) return
+        synchronized(fanSensorLock) {
+            if (!fanSensorRegistered) return
+            fanSensorHandler.removeCallbacks(fanSensorIdleUnregister)
+            runCatching { fanSensorManager?.unregisterListener(fanSensorListener) }
+            fanSensorRegistered = false
+            pendingFanSensorLatch?.countDown()
+            pendingFanSensorLatch = null
+            lastFanSensorRpm = 0
+            lastFanSensorEventAt = 0L
+            lastFanSensorValidRpm = 0
+            lastFanSensorValidAt = 0L
+        }
+    }
+
+    private fun readFanFromImiChargeWithFallback(
+        source: FanSource.ImiCharge,
+        context: Context?
+    ): FanState? {
         val speedRaw = invokeMiChargePath(source, "fan_real_speed")
         parseRunningFanRpm(speedRaw)?.let { rpm ->
+            releaseFanSensor()
             val level = parseFanLevel(invokeMiChargePath(source, "target_level"))
             return FanState(rpm = rpm, targetLevel = level, source = "IMiCharge:fan_real_speed")
         }
 
-        // Some Xiaomi kernels/HALs report 0 on pwm_fan/real_speed while another key
+        // Some Xiaomi kernels/HALs report 0 or 2 on pwm_fan/real_speed while another key
         // ("fan_speed") or platform sysfs node (e.g. soc:xiaomi_fan/real_speed) has
         // the live tachometer value. Probe those fallbacks lazily with zero churn.
         var altRaw: String? = null
         if (!imiAltSpeedUnsupported) {
             altRaw = invokeMiChargePath(source, "fan_speed")
             parseRunningFanRpm(altRaw)?.let { rpm ->
+                releaseFanSensor()
                 val level = parseFanLevel(invokeMiChargePath(source, "target_level"))
                 return FanState(rpm = rpm, targetLevel = level, source = "IMiCharge:fan_speed")
             }
@@ -361,25 +471,146 @@ internal object Telemetry {
         if (sysfsFallback != null) {
             sysfsRaw = readFileTextIfExists(sysfsFallback.rpmFile)
             parseRunningFanRpm(sysfsRaw)?.let { rpm ->
+                releaseFanSensor()
                 val level = sysfsFallback.levelFile?.let { parseFanLevel(readFileTextIfExists(it)) }
                     ?: parseFanLevel(invokeMiChargePath(source, "target_level"))
                 return FanState(rpm = rpm, targetLevel = level, source = sysfsFallback.rpmFile.path)
             }
         }
 
-        if (!loggedZeroRpmWhileActive) {
-            val level = parseFanLevel(invokeMiChargePath(source, "target_level"))
-            if (level != null && level > 0) {
-                loggedZeroRpmWhileActive = true
-                Log.i(
-                    ThemeEntry.TAG,
-                    "Fan RPM=0 while target_level=$level: fan_real_speed='${speedRaw?.trim()}' " +
-                        "fan_speed='${altRaw?.trim()}' sysfs=${sysfsFallback?.rpmFile?.path ?: "none"} " +
-                        "sysfsVal='${sysfsRaw?.trim()}'"
-                )
-            }
+        val level = sysfsFallback?.levelFile?.let { parseFanLevel(readFileTextIfExists(it)) }
+            ?: parseFanLevel(invokeMiChargePath(source, "target_level"))
+        val pwmDuty = sysfsFallback?.pwmDutyFile?.let { parseNonNegativeInt(readFileTextIfExists(it)) }
+        val rawValue = parseNonNegativeFanRpm(speedRaw) ?: parseNonNegativeFanRpm(sysfsRaw)
+
+        if (shouldQueryOpticalFanSensor(level, pwmDuty, rawValue)) {
+            readFanFromOpticalSensorIfAvailable(context, level)?.let { return it }
+        } else {
+            releaseFanSensor()
+        }
+
+        if (!loggedZeroRpmWhileActive && level != null && level > 0) {
+            loggedZeroRpmWhileActive = true
+            Log.i(
+                ThemeEntry.TAG,
+                "Fan RPM<100 while target_level=$level: fan_real_speed='${speedRaw?.trim()}' " +
+                    "fan_speed='${altRaw?.trim()}' sysfs=${sysfsFallback?.rpmFile?.path ?: "none"} " +
+                    "sysfsVal='${sysfsRaw?.trim()}' pwmDuty=$pwmDuty sensorAvailable=${fanSensor != null}"
+            )
         }
         return null
+    }
+
+    private fun shouldQueryOpticalFanSensor(
+        targetLevel: Int?,
+        pwmDuty: Int?,
+        rawSpeedValue: Int?
+    ): Boolean {
+        if (targetLevel != null && targetLevel > 0) return true
+        if (pwmDuty != null && pwmDuty > 0) return true
+        // When both target_level and pwm_duty explicitly report 0, the fan is off —
+        // skip activating the optical sensor to avoid unnecessary sensor power.
+        if (targetLevel == 0 && pwmDuty == 0) return false
+        // Some Xiaomi drivers emit sentinel 2 on real_speed while tachometer sync is inactive.
+        return rawSpeedValue == 2 || (targetLevel == null && pwmDuty == null)
+    }
+
+    private fun readFanFromOpticalSensorIfAvailable(
+        context: Context?,
+        targetLevel: Int?
+    ): FanState? {
+        val sensor = resolveOpticalFanSensor(context) ?: return null
+        val manager = fanSensorManager ?: return null
+
+        var waitLatch: CountDownLatch? = null
+        synchronized(fanSensorLock) {
+            if (!fanSensorRegistered) {
+                val latch = CountDownLatch(1)
+                pendingFanSensorLatch = latch
+                val ok = runCatching {
+                    manager.registerListener(
+                        fanSensorListener,
+                        sensor,
+                        FAN_SENSOR_SAMPLING_PERIOD_US,
+                        fanSensorHandler
+                    )
+                }.getOrDefault(false)
+                if (!ok) {
+                    pendingFanSensorLatch = null
+                    return null
+                }
+                fanSensorRegistered = true
+                waitLatch = latch
+            }
+            fanSensorHandler.removeCallbacks(fanSensorIdleUnregister)
+            fanSensorHandler.postDelayed(fanSensorIdleUnregister, FAN_SENSOR_IDLE_TIMEOUT_MS)
+        }
+
+        // On cold registration (background poller thread), wait briefly for the first
+        // optical sample (~100-200ms) so the sidebar displays RPM immediately on open.
+        if (waitLatch != null && Looper.myLooper() != Looper.getMainLooper()) {
+            runCatching {
+                waitLatch.await(FAN_SENSOR_FIRST_SAMPLE_WAIT_MS, TimeUnit.MILLISECONDS)
+            }
+        }
+
+        val now = SystemClock.elapsedRealtime()
+        val eventAt = lastFanSensorEventAt
+        val liveRpm = if (eventAt > 0L && now - eventAt <= FAN_SENSOR_STALE_MS) {
+            lastFanSensorRpm
+        } else {
+            0
+        }
+        val rpm = when {
+            liveRpm in FAN_MIN_RUNNING_RPM..FAN_MAX_SANE_RPM -> liveRpm
+            // Bridge brief single-frame optical sensor 0.0 misses while the fan is still active.
+            (targetLevel == null || targetLevel > 0) &&
+                lastFanSensorValidAt > 0L &&
+                now - lastFanSensorValidAt <= FAN_SENSOR_DROPOUT_GRACE_MS &&
+                lastFanSensorValidRpm in FAN_MIN_RUNNING_RPM..FAN_MAX_SANE_RPM -> lastFanSensorValidRpm
+            else -> return null
+        }
+
+        if (!loggedFanSensorActive) {
+            loggedFanSensorActive = true
+            Log.i(
+                ThemeEntry.TAG,
+                "Fan optical sensor active: ${sensor.name} (${sensor.stringType}, rpm=$rpm)"
+            )
+        }
+        return FanState(
+            rpm = rpm,
+            targetLevel = targetLevel,
+            source = "Sensor:$XIAOMI_FAN_SYNC_SENSOR_STRING_TYPE"
+        )
+    }
+
+    private fun resolveOpticalFanSensor(context: Context?): Sensor? {
+        if (fanSensorProbed) return fanSensor
+        val ctx = context ?: return null
+        synchronized(fanSensorLock) {
+            if (fanSensorProbed) return fanSensor
+            fanSensorProbed = true
+            val appCtx = ctx.applicationContext ?: ctx
+            val manager = runCatching {
+                appCtx.getSystemService(SensorManager::class.java)
+            }.getOrNull() ?: return null
+            val found = runCatching {
+                manager.getDefaultSensor(XIAOMI_FAN_SYNC_SENSOR_TYPE)
+                    ?: manager.getSensorList(Sensor.TYPE_ALL).firstOrNull {
+                        it.stringType == XIAOMI_FAN_SYNC_SENSOR_STRING_TYPE
+                    }
+            }.getOrNull()
+            if (found != null) {
+                fanSensorManager = manager
+                fanSensor = found
+                Log.i(
+                    ThemeEntry.TAG,
+                    "Fan optical sensor discovered: ${found.name} (type=${found.type}, stringType=${found.stringType})"
+                )
+            }
+            return found
+        }
     }
 
     private fun resolveImiSysfsFallback(): FanSource.Sysfs? {
@@ -480,6 +711,7 @@ internal object Telemetry {
 
     private fun probeSysfsFanSource(): FanSource.Sysfs? {
         var firstReadableNode: File? = null
+        var firstReadableRpm = 0
 
         for (path in fanRpmNodes) {
             val file = File(path)
@@ -489,6 +721,7 @@ internal object Telemetry {
             }
             if (firstReadableNode == null) {
                 firstReadableNode = file
+                firstReadableRpm = rpm
             }
         }
 
@@ -499,19 +732,38 @@ internal object Telemetry {
             }
             if (firstReadableNode == null) {
                 firstReadableNode = file
+                firstReadableRpm = rpm
             }
         }
 
-        return firstReadableNode?.let { lockSysfsFanSource(it, 0) }
+        return firstReadableNode?.let { lockSysfsFanSource(it, firstReadableRpm) }
     }
 
     private fun lockSysfsFanSource(rpmFile: File, probeRpm: Int): FanSource.Sysfs {
         val levelFile = findSysfsFanLevelFile(rpmFile)
+        val pwmDutyFile = findSysfsFanPwmDutyFile(rpmFile)
         Log.i(
             ThemeEntry.TAG,
-            "Fan source locked: sysfs rpm=${rpmFile.path} (probe=$probeRpm) level=${levelFile?.path ?: "none"}"
+            "Fan source locked: sysfs rpm=${rpmFile.path} (probe=$probeRpm) " +
+                "level=${levelFile?.path ?: "none"} pwm=${pwmDutyFile?.path ?: "none"}"
         )
-        return FanSource.Sysfs(rpmFile, levelFile)
+        return FanSource.Sysfs(rpmFile, levelFile, pwmDutyFile)
+    }
+
+    private fun findSysfsFanPwmDutyFile(rpmFile: File): File? {
+        rpmFile.parentFile?.let { parent ->
+            val sibling = File(parent, "pwm_duty")
+            if (parseNonNegativeInt(readFileTextIfExists(sibling)) != null) {
+                return sibling
+            }
+        }
+        for (path in fanPwmDutyNodes) {
+            val file = File(path)
+            if (parseNonNegativeInt(readFileTextIfExists(file)) != null) {
+                return file
+            }
+        }
+        return null
     }
 
     private fun findSysfsFanLevelFile(rpmFile: File): File? {
@@ -617,6 +869,11 @@ internal object Telemetry {
     private fun parseFanLevel(raw: String?): Int? {
         val value = parseFirstNumber(raw)?.toInt() ?: return null
         return value.takeIf { it in FAN_LEVEL_MIN..FAN_LEVEL_MAX }
+    }
+
+    private fun parseNonNegativeInt(raw: String?): Int? {
+        val value = parseFirstNumber(raw)?.toInt() ?: return null
+        return value.takeIf { it >= 0 }
     }
 
     private fun parseFirstNumber(raw: String?): Double? {

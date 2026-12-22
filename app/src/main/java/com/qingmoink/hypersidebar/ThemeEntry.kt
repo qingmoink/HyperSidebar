@@ -52,6 +52,18 @@ class ThemeEntry : XposedModule() {
     private var liveBackgroundOpacity: Float? = null
     @Volatile
     private var liveBackgroundRevision: Int = -1
+    @Volatile
+    private var livePortraitSet: Boolean? = null
+    @Volatile
+    private var liveLandscapeSet: Boolean? = null
+    @Volatile
+    private var livePortraitType: BackgroundMediaType? = null
+    @Volatile
+    private var liveLandscapeType: BackgroundMediaType? = null
+    @Volatile
+    private var livePortraitVideoCrop: VideoCropRect? = null
+    @Volatile
+    private var liveLandscapeVideoCrop: VideoCropRect? = null
     private val backgroundGeneration = WeakHashMap<ViewGroup, Int>()
     private val previewCaptureKeys = WeakHashMap<ViewGroup, String>()
 
@@ -153,11 +165,32 @@ class ThemeEntry : XposedModule() {
                     }
                     ThemePrefs.KEY_BACKGROUND_ENABLED,
                     ThemePrefs.KEY_BACKGROUND_OPACITY,
-                    ThemePrefs.KEY_BACKGROUND_REVISION -> {
+                    ThemePrefs.KEY_BACKGROUND_REVISION,
+                    ThemePrefs.KEY_PORTRAIT_SET,
+                    ThemePrefs.KEY_LANDSCAPE_SET,
+                    ThemePrefs.KEY_PORTRAIT_TYPE,
+                    ThemePrefs.KEY_LANDSCAPE_TYPE,
+                    ThemePrefs.KEY_PORTRAIT_VIDEO_CROP,
+                    ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP -> {
                         liveBackgroundEnabled = p.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false)
                         liveBackgroundOpacity = p.getFloat(
                             ThemePrefs.KEY_BACKGROUND_OPACITY,
                             ThemePrefs.DEFAULT_BACKGROUND_OPACITY
+                        )
+                        liveBackgroundRevision = p.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0)
+                        livePortraitSet = p.getBoolean(ThemePrefs.KEY_PORTRAIT_SET, false)
+                        liveLandscapeSet = p.getBoolean(ThemePrefs.KEY_LANDSCAPE_SET, false)
+                        livePortraitType = BackgroundMediaType.parse(
+                            p.getString(ThemePrefs.KEY_PORTRAIT_TYPE, null)
+                        )
+                        liveLandscapeType = BackgroundMediaType.parse(
+                            p.getString(ThemePrefs.KEY_LANDSCAPE_TYPE, null)
+                        )
+                        livePortraitVideoCrop = VideoCropRect.parse(
+                            p.getString(ThemePrefs.KEY_PORTRAIT_VIDEO_CROP, null)
+                        )
+                        liveLandscapeVideoCrop = VideoCropRect.parse(
+                            p.getString(ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP, null)
                         )
                         mainHandler.post { reapplyBackgrounds() }
                     }
@@ -228,10 +261,38 @@ class ThemeEntry : XposedModule() {
                     ThemePrefs.DEFAULT_BACKGROUND_OPACITY
                 )
                 val newBgRev = bundle.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0)
+                val newPortraitSet = if (bundle.containsKey(ThemePrefs.KEY_PORTRAIT_SET)) {
+                    bundle.getBoolean(ThemePrefs.KEY_PORTRAIT_SET, false)
+                } else {
+                    livePortraitSet
+                }
+                val newLandscapeSet = if (bundle.containsKey(ThemePrefs.KEY_LANDSCAPE_SET)) {
+                    bundle.getBoolean(ThemePrefs.KEY_LANDSCAPE_SET, false)
+                } else {
+                    liveLandscapeSet
+                }
+                val newPortraitType = BackgroundMediaType.parse(
+                    bundle.getString(ThemePrefs.KEY_PORTRAIT_TYPE)
+                )
+                val newLandscapeType = BackgroundMediaType.parse(
+                    bundle.getString(ThemePrefs.KEY_LANDSCAPE_TYPE)
+                )
+                val newPortraitVideoCrop = VideoCropRect.parse(
+                    bundle.getString(ThemePrefs.KEY_PORTRAIT_VIDEO_CROP)
+                )
+                val newLandscapeVideoCrop = VideoCropRect.parse(
+                    bundle.getString(ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP)
+                )
 
                 val bgChanged = liveBackgroundEnabled != newBgEnabled ||
                     liveBackgroundOpacity != newBgOpacity ||
-                    liveBackgroundRevision != newBgRev
+                    liveBackgroundRevision != newBgRev ||
+                    livePortraitSet != newPortraitSet ||
+                    liveLandscapeSet != newLandscapeSet ||
+                    livePortraitType != newPortraitType ||
+                    liveLandscapeType != newLandscapeType ||
+                    livePortraitVideoCrop != newPortraitVideoCrop ||
+                    liveLandscapeVideoCrop != newLandscapeVideoCrop
                 val configChanged = themeEnabled != newEnabled ||
                     visibleMetrics != newMetrics ||
                     detailedCoreUsage != newDetailed ||
@@ -244,6 +305,12 @@ class ThemeEntry : XposedModule() {
                 liveBackgroundEnabled = newBgEnabled
                 liveBackgroundOpacity = newBgOpacity
                 liveBackgroundRevision = newBgRev
+                livePortraitSet = newPortraitSet
+                liveLandscapeSet = newLandscapeSet
+                livePortraitType = newPortraitType
+                liveLandscapeType = newLandscapeType
+                livePortraitVideoCrop = newPortraitVideoCrop
+                liveLandscapeVideoCrop = newLandscapeVideoCrop
                 ChartRecorder.setActiveMode(appCtx, newChart)
 
                 mainHandler.post {
@@ -281,15 +348,93 @@ class ThemeEntry : XposedModule() {
         }
 
         val orientation = root.resources.configuration.orientation
-        val fileName = if (orientation == Configuration.ORIENTATION_LANDSCAPE) {
-            ThemePrefs.LANDSCAPE_FILE
+        val isLandscape = orientation == Configuration.ORIENTATION_LANDSCAPE
+        val slotSet = if (isLandscape) {
+            liveLandscapeSet ?: (prefs?.getBoolean(ThemePrefs.KEY_LANDSCAPE_SET, false) == true)
         } else {
-            ThemePrefs.PORTRAIT_FILE
+            livePortraitSet ?: (prefs?.getBoolean(ThemePrefs.KEY_PORTRAIT_SET, false) == true)
+        }
+        val mediaType = if (isLandscape) {
+            liveLandscapeType ?: BackgroundMediaType.parse(
+                prefs?.getString(ThemePrefs.KEY_LANDSCAPE_TYPE, null)
+            )
+        } else {
+            livePortraitType ?: BackgroundMediaType.parse(
+                prefs?.getString(ThemePrefs.KEY_PORTRAIT_TYPE, null)
+            )
+        }
+        val fileName = if (isLandscape) ThemePrefs.LANDSCAPE_FILE else ThemePrefs.PORTRAIT_FILE
+        val videoFileName = if (isLandscape) {
+            ThemePrefs.LANDSCAPE_VIDEO_FILE
+        } else {
+            ThemePrefs.PORTRAIT_VIDEO_FILE
         }
         val opacity = liveBackgroundOpacity ?: prefs?.getFloat(
             ThemePrefs.KEY_BACKGROUND_OPACITY,
             ThemePrefs.DEFAULT_BACKGROUND_OPACITY
         ) ?: ThemePrefs.DEFAULT_BACKGROUND_OPACITY
+        val revision = if (liveBackgroundRevision >= 0) {
+            liveBackgroundRevision
+        } else {
+            prefs?.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0) ?: 0
+        }
+
+        if (!slotSet) {
+            backgroundGeneration[root] = (backgroundGeneration[root] ?: 0) + 1
+            SidebarBackground.clear(root)
+            return
+        }
+
+        if (mediaType == BackgroundMediaType.VIDEO) {
+            val cropRect = if (isLandscape) {
+                liveLandscapeVideoCrop ?: VideoCropRect.parse(
+                    prefs?.getString(ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP, null)
+                )
+            } else {
+                livePortraitVideoCrop ?: VideoCropRect.parse(
+                    prefs?.getString(ThemePrefs.KEY_PORTRAIT_VIDEO_CROP, null)
+                )
+            }
+            val videoKey = "$videoFileName:$revision"
+            if (SidebarBackground.isPlayingVideoKey(root, videoKey)) {
+                SidebarBackground.updateOpacity(root, opacity, cropRect)
+                return
+            }
+            val generation = (backgroundGeneration[root] ?: 0) + 1
+            backgroundGeneration[root] = generation
+            Thread {
+                val poster = loadRemoteBitmap(fileName)
+                val videoPfd = openRemoteFileOrNull(videoFileName)
+                mainHandler.post {
+                    if (backgroundGeneration[root] != generation || !root.isAttachedToWindow) {
+                        runCatching { videoPfd?.close() }
+                        return@post
+                    }
+                    val stillBgEnabled = liveBackgroundEnabled
+                        ?: (currentPrefs()?.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false) == true)
+                    val stillEnabled = themeEnabled && stillBgEnabled
+                    if (stillEnabled && videoPfd != null) {
+                        SidebarBackground.applyVideo(
+                            root = root,
+                            posterBitmap = poster,
+                            videoPfd = videoPfd,
+                            opacity = opacity,
+                            videoKey = videoKey,
+                            cropRect = cropRect
+                        )
+                    } else {
+                        runCatching { videoPfd?.close() }
+                        if (stillEnabled && poster != null) {
+                            SidebarBackground.apply(root, poster, opacity)
+                        } else {
+                            SidebarBackground.clear(root)
+                        }
+                    }
+                }
+            }.start()
+            return
+        }
+
         val generation = (backgroundGeneration[root] ?: 0) + 1
         backgroundGeneration[root] = generation
 
@@ -309,6 +454,15 @@ class ThemeEntry : XposedModule() {
         }.start()
     }
 
+    private fun openRemoteFileOrNull(name: String): ParcelFileDescriptor? {
+        return try {
+            openRemoteFile(name)
+        } catch (t: Throwable) {
+            Log.w(TAG, "sidebar video $name unavailable (${t.javaClass.simpleName}: ${t.message})")
+            null
+        }
+    }
+
     private fun loadRemoteBitmap(name: String): Bitmap? {
         return try {
             val descriptor = openRemoteFile(name)
@@ -316,7 +470,7 @@ class ThemeEntry : XposedModule() {
                 BitmapFactory.decodeStream(input)
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "sidebar background $name unavailable", t)
+            Log.w(TAG, "sidebar background $name unavailable (${t.javaClass.simpleName}: ${t.message})")
             null
         }
     }
@@ -722,7 +876,10 @@ class ThemeEntry : XposedModule() {
             initialMetrics = visibleMetrics,
             initialDetailedCoreUsage = detailedCoreUsage,
             initialChartMetric = chartMetric,
-            onAttachSync = { syncConfigFromProvider(root.context) }
+            onAttachSync = {
+                syncConfigFromProvider(root.context)
+                applySidebarBackground(root)
+            }
         )
         sessions[root] = session
         root.addOnAttachStateChangeListener(session)
@@ -802,6 +959,7 @@ class ThemeEntry : XposedModule() {
         scale: Float
     ): Bitmap? {
         val originalBackground = root.background
+        SidebarBackground.setVideoVisibleForCapture(root, false)
         return try {
             val width = (root.width * scale).toInt().coerceAtLeast(1)
             val height = (root.height * scale).toInt().coerceAtLeast(1)
@@ -816,6 +974,7 @@ class ThemeEntry : XposedModule() {
             null
         } finally {
             root.background = originalBackground
+            SidebarBackground.setVideoVisibleForCapture(root, true)
         }
     }
 

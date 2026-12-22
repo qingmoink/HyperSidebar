@@ -27,7 +27,11 @@ internal enum class BackgroundKind(
     val fallbackAspectRatio: Float,
     val localName: String,
     val remoteName: String,
-    val setKey: String
+    val localVideoName: String,
+    val remoteVideoName: String,
+    val setKey: String,
+    val typeKey: String,
+    val videoCropKey: String
 ) {
     PORTRAIT(
         labelZh = "竖屏",
@@ -35,7 +39,11 @@ internal enum class BackgroundKind(
         fallbackAspectRatio = 290f / 467f,
         localName = ThemePrefs.PORTRAIT_LOCAL,
         remoteName = ThemePrefs.PORTRAIT_FILE,
-        setKey = ThemePrefs.KEY_PORTRAIT_SET
+        localVideoName = ThemePrefs.PORTRAIT_VIDEO_LOCAL,
+        remoteVideoName = ThemePrefs.PORTRAIT_VIDEO_FILE,
+        setKey = ThemePrefs.KEY_PORTRAIT_SET,
+        typeKey = ThemePrefs.KEY_PORTRAIT_TYPE,
+        videoCropKey = ThemePrefs.KEY_PORTRAIT_VIDEO_CROP
     ),
     LANDSCAPE(
         labelZh = "横屏",
@@ -43,7 +51,11 @@ internal enum class BackgroundKind(
         fallbackAspectRatio = 290f / 333f,
         localName = ThemePrefs.LANDSCAPE_LOCAL,
         remoteName = ThemePrefs.LANDSCAPE_FILE,
-        setKey = ThemePrefs.KEY_LANDSCAPE_SET
+        localVideoName = ThemePrefs.LANDSCAPE_VIDEO_LOCAL,
+        remoteVideoName = ThemePrefs.LANDSCAPE_VIDEO_FILE,
+        setKey = ThemePrefs.KEY_LANDSCAPE_SET,
+        typeKey = ThemePrefs.KEY_LANDSCAPE_TYPE,
+        videoCropKey = ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP
     );
 
     fun label(english: Boolean): String = if (english) labelEn else labelZh

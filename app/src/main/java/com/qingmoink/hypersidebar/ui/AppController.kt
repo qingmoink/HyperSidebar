@@ -10,17 +10,20 @@ import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.qingmoink.hypersidebar.BackgroundMediaType
 import com.qingmoink.hypersidebar.ChartMetric
 import com.qingmoink.hypersidebar.SidebarMetric
 import com.qingmoink.hypersidebar.ThemePrefs
 import com.qingmoink.hypersidebar.ThemeEntry
 import com.qingmoink.hypersidebar.PreviewProvider
+import com.qingmoink.hypersidebar.VideoCropRect
 import io.github.libxposed.service.HookedTarget
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import kotlin.math.roundToInt
 import java.util.concurrent.TimeUnit
 
@@ -57,6 +60,20 @@ internal class AppController(private val context: Context) {
     var hasPortrait by mutableStateOf(false)
         private set
     var hasLandscape by mutableStateOf(false)
+        private set
+    var portraitMediaType by mutableStateOf(BackgroundMediaType.IMAGE)
+        private set
+    var landscapeMediaType by mutableStateOf(BackgroundMediaType.IMAGE)
+        private set
+    var portraitVideoFile by mutableStateOf<File?>(null)
+        private set
+    var landscapeVideoFile by mutableStateOf<File?>(null)
+        private set
+    var portraitVideoCrop by mutableStateOf(VideoCropRect.DEFAULT)
+        private set
+    var landscapeVideoCrop by mutableStateOf(VideoCropRect.DEFAULT)
+        private set
+    var backgroundRevision by mutableStateOf(0)
         private set
     var portraitPreview by mutableStateOf<Bitmap?>(null)
         private set
@@ -134,11 +151,27 @@ internal class AppController(private val context: Context) {
             ThemePrefs.DEFAULT_BACKGROUND_OPACITY
         )
             .coerceIn(0f, 1f)
+        val localPortraitVideo = File(context.filesDir, ThemePrefs.PORTRAIT_VIDEO_LOCAL)
+        val localLandscapeVideo = File(context.filesDir, ThemePrefs.LANDSCAPE_VIDEO_LOCAL)
+        portraitMediaType = BackgroundMediaType.parse(p.getString(ThemePrefs.KEY_PORTRAIT_TYPE, null))
+        landscapeMediaType = BackgroundMediaType.parse(p.getString(ThemePrefs.KEY_LANDSCAPE_TYPE, null))
+        portraitVideoCrop = VideoCropRect.parse(p.getString(ThemePrefs.KEY_PORTRAIT_VIDEO_CROP, null))
+        landscapeVideoCrop = VideoCropRect.parse(p.getString(ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP, null))
+        portraitVideoFile = localPortraitVideo.takeIf {
+            portraitMediaType == BackgroundMediaType.VIDEO && it.isFile
+        }
+        landscapeVideoFile = localLandscapeVideo.takeIf {
+            landscapeMediaType == BackgroundMediaType.VIDEO && it.isFile
+        }
         hasPortrait = p.getBoolean(ThemePrefs.KEY_PORTRAIT_SET, false) ||
-            File(context.filesDir, ThemePrefs.PORTRAIT_LOCAL).isFile
+            File(context.filesDir, ThemePrefs.PORTRAIT_LOCAL).isFile ||
+            portraitVideoFile != null
         hasLandscape = p.getBoolean(ThemePrefs.KEY_LANDSCAPE_SET, false) ||
-            File(context.filesDir, ThemePrefs.LANDSCAPE_LOCAL).isFile
-        mirrorLiveConfig(p.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0))
+            File(context.filesDir, ThemePrefs.LANDSCAPE_LOCAL).isFile ||
+            landscapeVideoFile != null
+        val rev = p.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0)
+        backgroundRevision = rev
+        mirrorLiveConfig(rev)
     }
 
     private fun mirrorLiveConfig(backgroundRevision: Int? = null) {
@@ -153,12 +186,33 @@ internal class AppController(private val context: Context) {
             .putBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, backgroundEnabled)
             .putFloat(ThemePrefs.KEY_BACKGROUND_OPACITY, backgroundOpacity)
             .putInt(ThemePrefs.KEY_BACKGROUND_REVISION, rev)
+            .putBoolean(ThemePrefs.KEY_PORTRAIT_SET, hasPortrait)
+            .putBoolean(ThemePrefs.KEY_LANDSCAPE_SET, hasLandscape)
+            .putString(ThemePrefs.KEY_PORTRAIT_TYPE, portraitMediaType.key)
+            .putString(ThemePrefs.KEY_LANDSCAPE_TYPE, landscapeMediaType.key)
+            .putString(ThemePrefs.KEY_PORTRAIT_VIDEO_CROP, portraitVideoCrop.encode())
+            .putString(ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP, landscapeVideoCrop.encode())
             .commit()
     }
 
     private fun loadLocalPreviews() {
+        val local = context.getSharedPreferences(PreviewProvider.CONFIG_PREFS, Context.MODE_PRIVATE)
+        portraitVideoCrop = VideoCropRect.parse(local.getString(ThemePrefs.KEY_PORTRAIT_VIDEO_CROP, null))
+        landscapeVideoCrop = VideoCropRect.parse(local.getString(ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP, null))
         portraitPreview = decodePreview(File(context.filesDir, ThemePrefs.PORTRAIT_LOCAL))
         landscapePreview = decodePreview(File(context.filesDir, ThemePrefs.LANDSCAPE_LOCAL))
+        val localPortraitVideo = File(context.filesDir, ThemePrefs.PORTRAIT_VIDEO_LOCAL)
+        val localLandscapeVideo = File(context.filesDir, ThemePrefs.LANDSCAPE_VIDEO_LOCAL)
+        if (localPortraitVideo.isFile) {
+            portraitMediaType = BackgroundMediaType.VIDEO
+            portraitVideoFile = localPortraitVideo
+            hasPortrait = true
+        }
+        if (localLandscapeVideo.isFile) {
+            landscapeMediaType = BackgroundMediaType.VIDEO
+            landscapeVideoFile = localLandscapeVideo
+            hasLandscape = true
+        }
         if (portraitPreview != null) hasPortrait = true
         if (landscapePreview != null) hasLandscape = true
     }
@@ -466,6 +520,8 @@ internal class AppController(private val context: Context) {
                 )
                 val localFile = File(context.filesDir, kind.localName)
                 source.copyTo(localFile, overwrite = true)
+                File(context.filesDir, kind.localVideoName).delete()
+                runCatching { service.deleteRemoteFile(kind.remoteVideoName) }
                 val bytes = localFile.readBytes()
                 android.os.ParcelFileDescriptor.AutoCloseOutputStream(
                     service.openRemoteFile(kind.remoteName)
@@ -474,23 +530,32 @@ internal class AppController(private val context: Context) {
                 preferences.edit()
                     .putBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, true)
                     .putBoolean(kind.setKey, true)
+                    .putString(kind.typeKey, BackgroundMediaType.IMAGE.key)
+                    .putString(kind.videoCropKey, VideoCropRect.DEFAULT.encode())
                     .putInt(ThemePrefs.KEY_BACKGROUND_REVISION, revision)
                     .apply()
                 val preview = decodePreview(localFile)
                 withContext(Dispatchers.Main) {
                     if (kind == BackgroundKind.PORTRAIT) {
                         portraitPreview = preview
+                        portraitMediaType = BackgroundMediaType.IMAGE
+                        portraitVideoFile = null
+                        portraitVideoCrop = VideoCropRect.DEFAULT
                         hasPortrait = true
                     } else {
                         landscapePreview = preview
+                        landscapeMediaType = BackgroundMediaType.IMAGE
+                        landscapeVideoFile = null
+                        landscapeVideoCrop = VideoCropRect.DEFAULT
                         hasLandscape = true
                     }
                     backgroundEnabled = true
+                    backgroundRevision = revision
                     mirrorLiveConfig(revision)
                     message = localized(
                         context,
-                        "${kind.label(false)}背景已保存",
-                        "${kind.label(true)} background saved"
+                        "${kind.label(false)}图片背景已保存",
+                        "${kind.label(true)} image background saved"
                     )
                 }
                 Result.success(Unit)
@@ -508,6 +573,116 @@ internal class AppController(private val context: Context) {
         }
     }
 
+    suspend fun importCroppedVideo(
+        kind: BackgroundKind,
+        posterCachePath: String,
+        videoCachePath: String,
+        cropRect: VideoCropRect
+    ): Result<Unit> {
+        val svc = service
+        val p = prefs
+        withContext(Dispatchers.Main) {
+            busy = true
+            message = localized(
+                context,
+                "正在保存${kind.label(false)}视频背景…",
+                "Saving ${kind.label(true).lowercase()} video background..."
+            )
+        }
+        return withContext(Dispatchers.IO) {
+            val posterSource = File(posterCachePath)
+            val videoSource = File(videoCachePath)
+            try {
+                val service = svc ?: error(
+                    localized(context, "Xposed 服务未连接", "Xposed service is not connected")
+                )
+                val preferences = p ?: error(
+                    localized(context, "模块设置未就绪", "Module settings are not ready")
+                )
+                if (!posterSource.isFile || !videoSource.isFile) {
+                    error(localized(context, "裁切结果文件不存在", "Cropped media file does not exist"))
+                }
+
+                val localPoster = File(context.filesDir, kind.localName)
+                posterSource.copyTo(localPoster, overwrite = true)
+
+                val localVideo = File(context.filesDir, kind.localVideoName)
+                if (localVideo.exists()) localVideo.delete()
+                if (!videoSource.renameTo(localVideo)) {
+                    videoSource.copyTo(localVideo, overwrite = true)
+                    runCatching { videoSource.delete() }
+                }
+                runCatching { posterSource.delete() }
+
+                android.os.ParcelFileDescriptor.AutoCloseOutputStream(
+                    service.openRemoteFile(kind.remoteVideoName)
+                ).use { remoteOut ->
+                    FileInputStream(localVideo).use { videoIn ->
+                        videoIn.copyTo(remoteOut, bufferSize = 64 * 1024)
+                    }
+                }
+                android.os.ParcelFileDescriptor.AutoCloseOutputStream(
+                    service.openRemoteFile(kind.remoteName)
+                ).use { remoteOut ->
+                    FileInputStream(localPoster).use { posterIn ->
+                        posterIn.copyTo(remoteOut, bufferSize = 32 * 1024)
+                    }
+                }
+
+                val revision = preferences.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0) + 1
+                preferences.edit()
+                    .putBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, true)
+                    .putBoolean(kind.setKey, true)
+                    .putString(kind.typeKey, BackgroundMediaType.VIDEO.key)
+                    .putString(kind.videoCropKey, cropRect.encode())
+                    .putInt(ThemePrefs.KEY_BACKGROUND_REVISION, revision)
+                    .apply()
+
+                val preview = decodePreview(localPoster)
+                withContext(Dispatchers.Main) {
+                    if (kind == BackgroundKind.PORTRAIT) {
+                        portraitPreview = preview
+                        portraitMediaType = BackgroundMediaType.VIDEO
+                        portraitVideoFile = localVideo
+                        portraitVideoCrop = cropRect
+                        hasPortrait = true
+                    } else {
+                        landscapePreview = preview
+                        landscapeMediaType = BackgroundMediaType.VIDEO
+                        landscapeVideoFile = localVideo
+                        landscapeVideoCrop = cropRect
+                        hasLandscape = true
+                    }
+                    backgroundEnabled = true
+                    backgroundRevision = revision
+                    mirrorLiveConfig(revision)
+                    message = localized(
+                        context,
+                        "${kind.label(false)}视频背景已保存",
+                        "${kind.label(true)} video background saved"
+                    )
+                }
+                Result.success(Unit)
+            } catch (t: Throwable) {
+                runCatching { posterSource.delete() }
+                runCatching { videoSource.delete() }
+                Log.w("PerfThemeApp", "import cropped video background failed", t)
+                withContext(Dispatchers.Main) {
+                    message = localized(
+                        context,
+                        "视频背景保存失败：${t.message ?: "未知错误"}",
+                        "Failed to save video background: ${t.message ?: "Unknown error"}"
+                    )
+                }
+                Result.failure(t)
+            } finally {
+                withContext(Dispatchers.Main) {
+                    busy = false
+                }
+            }
+        }
+    }
+
     suspend fun resetCustomizationSettings(): Result<Unit> {
         val svc = service
         val p = prefs
@@ -521,8 +696,12 @@ internal class AppController(private val context: Context) {
                 )
                 runCatching { service.deleteRemoteFile(ThemePrefs.PORTRAIT_FILE) }
                 runCatching { service.deleteRemoteFile(ThemePrefs.LANDSCAPE_FILE) }
+                runCatching { service.deleteRemoteFile(ThemePrefs.PORTRAIT_VIDEO_FILE) }
+                runCatching { service.deleteRemoteFile(ThemePrefs.LANDSCAPE_VIDEO_FILE) }
                 File(context.filesDir, ThemePrefs.PORTRAIT_LOCAL).delete()
                 File(context.filesDir, ThemePrefs.LANDSCAPE_LOCAL).delete()
+                File(context.filesDir, ThemePrefs.PORTRAIT_VIDEO_LOCAL).delete()
+                File(context.filesDir, ThemePrefs.LANDSCAPE_VIDEO_LOCAL).delete()
                 val revision = preferences.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0) + 1
                 preferences.edit()
                     .putString(ThemePrefs.KEY_CHART_METRIC, ChartMetric.DEFAULT.key)
@@ -538,6 +717,10 @@ internal class AppController(private val context: Context) {
                     )
                     .putBoolean(ThemePrefs.KEY_PORTRAIT_SET, false)
                     .putBoolean(ThemePrefs.KEY_LANDSCAPE_SET, false)
+                    .putString(ThemePrefs.KEY_PORTRAIT_TYPE, BackgroundMediaType.IMAGE.key)
+                    .putString(ThemePrefs.KEY_LANDSCAPE_TYPE, BackgroundMediaType.IMAGE.key)
+                    .putString(ThemePrefs.KEY_PORTRAIT_VIDEO_CROP, VideoCropRect.DEFAULT.encode())
+                    .putString(ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP, VideoCropRect.DEFAULT.encode())
                     .putInt(ThemePrefs.KEY_BACKGROUND_REVISION, revision)
                     .apply()
                 withContext(Dispatchers.Main) {
@@ -548,8 +731,15 @@ internal class AppController(private val context: Context) {
                     backgroundOpacity = ThemePrefs.DEFAULT_BACKGROUND_OPACITY
                     hasPortrait = false
                     hasLandscape = false
+                    portraitMediaType = BackgroundMediaType.IMAGE
+                    landscapeMediaType = BackgroundMediaType.IMAGE
+                    portraitVideoFile = null
+                    landscapeVideoFile = null
+                    portraitVideoCrop = VideoCropRect.DEFAULT
+                    landscapeVideoCrop = VideoCropRect.DEFAULT
                     portraitPreview = null
                     landscapePreview = null
+                    backgroundRevision = revision
                     mirrorLiveConfig(revision)
                     message = localized(
                         context,
@@ -585,8 +775,12 @@ internal class AppController(private val context: Context) {
                 )
                 runCatching { service.deleteRemoteFile(ThemePrefs.PORTRAIT_FILE) }
                 runCatching { service.deleteRemoteFile(ThemePrefs.LANDSCAPE_FILE) }
+                runCatching { service.deleteRemoteFile(ThemePrefs.PORTRAIT_VIDEO_FILE) }
+                runCatching { service.deleteRemoteFile(ThemePrefs.LANDSCAPE_VIDEO_FILE) }
                 File(context.filesDir, ThemePrefs.PORTRAIT_LOCAL).delete()
                 File(context.filesDir, ThemePrefs.LANDSCAPE_LOCAL).delete()
+                File(context.filesDir, ThemePrefs.PORTRAIT_VIDEO_LOCAL).delete()
+                File(context.filesDir, ThemePrefs.LANDSCAPE_VIDEO_LOCAL).delete()
                 val revision = preferences.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0) + 1
                 preferences.edit()
                     .putFloat(
@@ -595,14 +789,25 @@ internal class AppController(private val context: Context) {
                     )
                     .putBoolean(ThemePrefs.KEY_PORTRAIT_SET, false)
                     .putBoolean(ThemePrefs.KEY_LANDSCAPE_SET, false)
+                    .putString(ThemePrefs.KEY_PORTRAIT_TYPE, BackgroundMediaType.IMAGE.key)
+                    .putString(ThemePrefs.KEY_LANDSCAPE_TYPE, BackgroundMediaType.IMAGE.key)
+                    .putString(ThemePrefs.KEY_PORTRAIT_VIDEO_CROP, VideoCropRect.DEFAULT.encode())
+                    .putString(ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP, VideoCropRect.DEFAULT.encode())
                     .putInt(ThemePrefs.KEY_BACKGROUND_REVISION, revision)
                     .apply()
                 withContext(Dispatchers.Main) {
                     backgroundOpacity = ThemePrefs.DEFAULT_BACKGROUND_OPACITY
                     hasPortrait = false
                     hasLandscape = false
+                    portraitMediaType = BackgroundMediaType.IMAGE
+                    landscapeMediaType = BackgroundMediaType.IMAGE
+                    portraitVideoFile = null
+                    landscapeVideoFile = null
+                    portraitVideoCrop = VideoCropRect.DEFAULT
+                    landscapeVideoCrop = VideoCropRect.DEFAULT
                     portraitPreview = null
                     landscapePreview = null
+                    backgroundRevision = revision
                     mirrorLiveConfig(revision)
                     message = localized(context, "已恢复默认背景", "Default background restored")
                 }

@@ -25,8 +25,8 @@ An LSPosed module that adds customization features to the **HyperOS game sidebar
   - full-width card below Network Acceleration / Memory Optimization with responsive portrait & landscape layout, vector plug icon, and capsule switch (`Off / On`);
   - controls hardware bypass charging directly without interfering with stock automatic in-game activation, with bidirectional sync to HyperOS's floating "Smart charging active" notification.
 - **Custom background**:
-  - separate portrait / landscape sidebar background images and adjustable opacity;
-  - automatically captures the real sidebar aspect ratio and previews the actual UI screenshot;
+  - separate portrait / landscape sidebar **image or video** backgrounds and adjustable opacity, both supporting interactive pan & pinch-zoom cropping;
+  - automatically captures the real sidebar aspect ratio and previews the actual UI screenshot with live video preview;
   - one-tap reset to defaults with confirmation dialogs.
 - **Miuix UI & Appearance customization**:
   - home status card and device information;
@@ -65,7 +65,7 @@ After opening the app:
 - **Settings → Customization**:
   - pick the 1-minute curve metric;
   - open "Display metrics" to toggle individual telemetry items or enable "Detailed CPU core usage";
-  - enable "Enable custom background", open "Custom background settings", open the Game Toolbox once for real captures, then crop portrait / landscape images and adjust opacity;
+  - enable "Enable custom background", open "Custom background settings", open the Game Toolbox once for real captures, then select & crop portrait / landscape images or videos and adjust opacity;
   - use "Reset → Reset to default settings" to restore all customization defaults.
 - **Settings → Appearance**: configure theme mode, bottom navigation bar style & label display, real-time blur & material style (Light frosted / Soft glass), and predictive back animation (applies only to the companion app UI).
 - **Settings → Language**: switch between "Follow system / Simplified Chinese / English".
@@ -76,7 +76,7 @@ After opening the app:
 
 - Designed for the modern HyperOS Game Toolbox with `GameToolboxMainView.setRootView`; layouts or resource IDs may change between Security Center versions.
 - GPU usage depends on the device kernel and sysfs / stock callbacks; some devices may only report 0% or "No data".
-- Fan RPM reads `miui.util.IMiCharge` first with lazy multi-path sysfs fallbacks; devices without a fan or with the fan off show "No data".
+- Fan RPM reads `miui.util.IMiCharge` and multi-path sysfs first, and lazily falls back to Xiaomi's optical tachometer sensor (`xiaomi.sensor.back_sync`, auto-unregistered when the sidebar closes) on built-in fan devices such as REDMI K90 Ultra where `real_speed` returns an invalid sentinel; devices without a fan or with the fan off show "No data".
 - Charging power and bypass charging depend on device battery and `IMiCharge` support; charging power shows "No data" when unplugged.
 - Custom background capture requires opening the Game Toolbox first; if an orientation has not been captured, the app's default ratio is used.
 - In "Follow system" language mode, Chinese systems display Chinese and all other system languages display English.

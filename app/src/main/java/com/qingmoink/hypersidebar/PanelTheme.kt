@@ -158,6 +158,7 @@ internal class PanelTheme(
 
     override fun onViewDetachedFromWindow(v: View) {
         persistFpsHistory()
+        SidebarBackground.releaseVideo(root)
         FpsRecorder.setPanelVisible(root.context, false)
         ChartRecorder.setPanelVisible(root.context, false)
         alive = false
@@ -265,14 +266,20 @@ internal class PanelTheme(
 
         // Create all custom metric views once; rebuildMetricGrid() attaches only
         // the user-selected items in clean 2-column rows.
+        // Match stock CPU/Memory behavior: show "0" + unit while fetching live data,
+        // and only show "无数据" once a poll confirms the metric is unavailable.
         gpuMetric = MetricFactory.create(
             context = context,
             labelText = "GPU",
             typography = metricTypography,
-            initialValue = "无数据",
+            initialValue = "0",
             unitText = "%"
         )
-        renderGpu(null)
+        if (cachedGpuHasSampled && !cachedGpuHadData) {
+            renderGpu(null)
+        } else {
+            renderMetricLoading(gpuMetric, "GPU 利用率", "%")
+        }
         if (gpuValueById != null) {
             watchNativeGpu(gpuValueById)
         }
@@ -281,41 +288,57 @@ internal class PanelTheme(
             context = context,
             labelText = "风扇",
             typography = metricTypography,
-            initialValue = "无数据",
+            initialValue = "0",
             unitText = "RPM"
         )
         fanShowingNoData = false
-        renderFan(null)
+        if (cachedFanHasSampled && !cachedFanHadData) {
+            renderFan(null)
+        } else {
+            renderMetricLoading(fanMetric, "风扇转速", " RPM")
+        }
 
         socTempMetric = MetricFactory.create(
             context = context,
             labelText = "SoC",
             typography = metricTypography,
-            initialValue = "无数据",
+            initialValue = "0",
             unitText = "°C"
         )
         socTempShowingNoData = false
-        renderSocTemp(null)
+        if (cachedSocTempHasSampled && !cachedSocTempHadData) {
+            renderSocTemp(null)
+        } else {
+            renderMetricLoading(socTempMetric, "SoC 温度", "°C")
+        }
 
         batteryTempMetric = MetricFactory.create(
             context = context,
             labelText = "电池",
             typography = metricTypography,
-            initialValue = "无数据",
+            initialValue = "0",
             unitText = "°C"
         )
         batteryTempShowingNoData = false
-        renderBatteryTemp(null)
+        if (cachedBatteryTempHasSampled && !cachedBatteryTempHadData) {
+            renderBatteryTemp(null)
+        } else {
+            renderMetricLoading(batteryTempMetric, "电池温度", "°C")
+        }
 
         chargePowerMetric = MetricFactory.create(
             context = context,
             labelText = "充电",
             typography = metricTypography,
-            initialValue = "无数据",
+            initialValue = "0",
             unitText = "W"
         )
         chargePowerShowingNoData = false
-        renderChargePower(null)
+        if (cachedChargePowerHasSampled && !cachedChargePowerHadData) {
+            renderChargePower(null)
+        } else {
+            renderMetricLoading(chargePowerMetric, "充电功率", "W")
+        }
 
         val wrapper = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -1220,10 +1243,9 @@ internal class PanelTheme(
 
     private fun startPolling() {
         if (poll != null) return
-        val initialDelayMs = if (detailedCoreUsage || chartMetric != ChartMetric.FPS) 0L else 200L
         poll = executor.scheduleWithFixedDelay(
             { pollOnce() },
-            initialDelayMs,
+            0L,
             1000L,
             TimeUnit.MILLISECONDS
         )
@@ -1232,6 +1254,9 @@ internal class PanelTheme(
     private fun stopPolling() {
         poll?.cancel(false)
         poll = null
+        if (chartMetric != ChartMetric.FAN_RPM) {
+            Telemetry.releaseFanSensor()
+        }
     }
 
     private fun pollOnce() {
@@ -1260,7 +1285,12 @@ internal class PanelTheme(
             } else {
                 null
             }
-            val fan = if (needFan) Telemetry.readFan() else null
+            val fan = if (needFan) {
+                Telemetry.readFan(context)
+            } else {
+                Telemetry.releaseFanSensor()
+                null
+            }
             val socTemp = if (needSocTemp) Telemetry.readSocTempCelsius() else null
             val battery = if (needBatteryTemp || needChargePower || needSignedPower) {
                 Telemetry.readBatteryTelemetry(
@@ -1312,6 +1342,8 @@ internal class PanelTheme(
                             lastGpuSource = driver.source
                             Log.i(ThemeEntry.TAG, "GPU sysfs source=${driver.source} value=${driver.percent}")
                         }
+                        cachedGpuHadData = chosen != null && !chosen.isNaN()
+                        cachedGpuHasSampled = true
                         renderGpu(chosen)
                     }
                     if (SidebarMetric.FAN in active) {
@@ -1319,16 +1351,26 @@ internal class PanelTheme(
                             lastFanSource = fan.source
                             Log.i(ThemeEntry.TAG, "Fan source=${fan.source} rpm=${fan.rpm} level=${fan.targetLevel}")
                         }
+                        cachedFanHadData = fan?.rpm != null
+                        cachedFanHasSampled = true
                         renderFan(fan)
                     }
                     if (SidebarMetric.SOC_TEMP in active) {
+                        cachedSocTempHadData = socTemp != null && !socTemp.isNaN()
+                        cachedSocTempHasSampled = true
                         renderSocTemp(socTemp)
                     }
                     if (SidebarMetric.BATTERY_TEMP in active) {
-                        renderBatteryTemp(battery?.tempCelsius)
+                        val battTemp = battery?.tempCelsius
+                        cachedBatteryTempHadData = battTemp != null && !battTemp.isNaN()
+                        cachedBatteryTempHasSampled = true
+                        renderBatteryTemp(battTemp)
                     }
                     if (SidebarMetric.CHARGE_POWER in active) {
-                        renderChargePower(battery?.chargePowerWatts)
+                        val chargeWatts = battery?.chargePowerWatts
+                        cachedChargePowerHadData = chargeWatts != null && !chargeWatts.isNaN()
+                        cachedChargePowerHasSampled = true
+                        renderChargePower(chargeWatts)
                     }
                 }
             }
@@ -1392,6 +1434,19 @@ internal class PanelTheme(
             ChartRecorder.getSamples(context, mode)
         }
         card.chart.setSamples(samples)
+    }
+
+    private fun renderMetricLoading(
+        metric: MetricViews?,
+        descriptionPrefix: String,
+        unitSuffix: String
+    ) {
+        val target = metric ?: return
+        target.value.text = "0"
+        target.value.alpha = 1f
+        target.unit.visibility = View.VISIBLE
+        target.bar.setMetric(0f, true)
+        target.root.contentDescription = "$descriptionPrefix 0$unitSuffix"
     }
 
     private fun renderGpu(percent: Double?) {
@@ -1728,6 +1783,31 @@ internal class PanelTheme(
         private const val FPS_WINDOW_MS = 60_000L
         private const val PREFS_NAME = "hgt_perftheme_history"
         private const val FPS_HISTORY_KEY = "fps_1min"
+
+        @Volatile
+        private var cachedGpuHadData: Boolean = false
+        @Volatile
+        private var cachedGpuHasSampled: Boolean = false
+
+        @Volatile
+        private var cachedFanHadData: Boolean = false
+        @Volatile
+        private var cachedFanHasSampled: Boolean = false
+
+        @Volatile
+        private var cachedSocTempHadData: Boolean = false
+        @Volatile
+        private var cachedSocTempHasSampled: Boolean = false
+
+        @Volatile
+        private var cachedBatteryTempHadData: Boolean = false
+        @Volatile
+        private var cachedBatteryTempHasSampled: Boolean = false
+
+        @Volatile
+        private var cachedChargePowerHadData: Boolean = false
+        @Volatile
+        private var cachedChargePowerHasSampled: Boolean = false
 
         private val executor: ScheduledExecutorService =
             Executors.newSingleThreadScheduledExecutor { runnable ->
