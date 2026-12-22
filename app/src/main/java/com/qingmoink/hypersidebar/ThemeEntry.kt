@@ -96,6 +96,7 @@ class ThemeEntry : XposedModule() {
                     val prefs = currentPrefs()
                     themeEnabled = prefs?.getBoolean(ThemePrefs.KEY_ENABLED, themeEnabled) ?: themeEnabled
                     if (root != null) {
+                        ModuleLogger.bindXposedContext(root.context)
                         if (themeEnabled) {
                             mainHandler.post { ensureSession(root) }
                         } else {
@@ -107,9 +108,9 @@ class ThemeEntry : XposedModule() {
                     }
                     result
                 })
-            Log.i(TAG, "performance theme hook installed")
+            ModuleLogger.xposed(LogEntryLevel.INFO, "ThemeEntry", "Performance theme hook installed")
         } catch (t: Throwable) {
-            Log.e(TAG, "failed to install performance theme hook", t)
+            ModuleLogger.xposed(LogEntryLevel.ERROR, "ThemeEntry", "Failed to install performance theme hook", t)
         }
 
         installGameContextHook(setRootView.parameterTypes[0], param.classLoader)
@@ -128,6 +129,7 @@ class ThemeEntry : XposedModule() {
             visibleMetrics = SidebarMetric.parse(prefs.getString(ThemePrefs.KEY_VISIBLE_METRICS, null))
             detailedCoreUsage = prefs.getBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, false)
             chartMetric = ChartMetric.parse(prefs.getString(ThemePrefs.KEY_CHART_METRIC, null))
+            ModuleLogger.outputLevel = LogOutputLevel.parse(prefs.getString(ThemePrefs.KEY_LOG_LEVEL, null))
             FpsRecorder.setActiveChartMetric(null, chartMetric)
             val listener = SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
                 when (key) {
@@ -143,10 +145,23 @@ class ThemeEntry : XposedModule() {
                         chartMetric = ChartMetric.parse(
                             p.getString(ThemePrefs.KEY_CHART_METRIC, null)
                         )
+                        ModuleLogger.outputLevel = LogOutputLevel.parse(
+                            p.getString(ThemePrefs.KEY_LOG_LEVEL, null)
+                        )
                         mainHandler.post {
                             reapplyTheming()
                             reapplyVisibleMetrics()
                         }
+                    }
+                    ThemePrefs.KEY_LOG_LEVEL -> {
+                        ModuleLogger.outputLevel = LogOutputLevel.parse(
+                            p.getString(ThemePrefs.KEY_LOG_LEVEL, null)
+                        )
+                        ModuleLogger.xposed(
+                            LogEntryLevel.INFO,
+                            "Config",
+                            "Log output level updated: ${ModuleLogger.outputLevel.key}"
+                        )
                     }
                     ThemePrefs.KEY_VISIBLE_METRICS,
                     ThemePrefs.KEY_DETAILED_CORE_USAGE,
@@ -255,6 +270,8 @@ class ThemeEntry : XposedModule() {
                 val newMetrics = SidebarMetric.parse(bundle.getString(ThemePrefs.KEY_VISIBLE_METRICS))
                 val newDetailed = bundle.getBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, detailedCoreUsage)
                 val newChart = ChartMetric.parse(bundle.getString(ThemePrefs.KEY_CHART_METRIC))
+                val newLogLevel = LogOutputLevel.parse(bundle.getString(ThemePrefs.KEY_LOG_LEVEL))
+                ModuleLogger.outputLevel = newLogLevel
                 val newBgEnabled = bundle.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false)
                 val newBgOpacity = bundle.getFloat(
                     ThemePrefs.KEY_BACKGROUND_OPACITY,
@@ -458,7 +475,11 @@ class ThemeEntry : XposedModule() {
         return try {
             openRemoteFile(name)
         } catch (t: Throwable) {
-            Log.w(TAG, "sidebar video $name unavailable (${t.javaClass.simpleName}: ${t.message})")
+            ModuleLogger.xposed(
+                LogEntryLevel.WARN,
+                "Background",
+                "Sidebar video $name unavailable (${t.javaClass.simpleName}: ${t.message})"
+            )
             null
         }
     }
@@ -470,7 +491,11 @@ class ThemeEntry : XposedModule() {
                 BitmapFactory.decodeStream(input)
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "sidebar background $name unavailable (${t.javaClass.simpleName}: ${t.message})")
+            ModuleLogger.xposed(
+                LogEntryLevel.WARN,
+                "Background",
+                "Sidebar background $name unavailable (${t.javaClass.simpleName}: ${t.message})"
+            )
             null
         }
     }

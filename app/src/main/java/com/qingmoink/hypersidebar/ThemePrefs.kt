@@ -48,6 +48,25 @@ internal enum class ChartMetric(val key: String) {
     }
 }
 
+internal enum class LogOutputLevel(
+    val key: String,
+    val priority: Int
+) {
+    NORMAL("normal", 1),
+    OFF("off", 5);
+
+    companion object {
+        val DEFAULT: LogOutputLevel = NORMAL
+
+        fun parse(raw: String?): LogOutputLevel {
+            return when (raw?.trim()?.lowercase()) {
+                "off", "disabled", "none" -> OFF
+                else -> NORMAL
+            }
+        }
+    }
+}
+
 internal enum class BackgroundMediaType(val key: String) {
     IMAGE("image"),
     VIDEO("video");
@@ -146,6 +165,7 @@ internal object ThemePrefs {
     const val KEY_VISIBLE_METRICS = "visible_metrics"
     const val KEY_DETAILED_CORE_USAGE = "detailed_core_usage"
     const val KEY_CHART_METRIC = "chart_metric"
+    const val KEY_LOG_LEVEL = "log_level"
     const val DEFAULT_BACKGROUND_OPACITY = 0.78f
     const val PORTRAIT_FILE = "sidebar_portrait.jpg"
     const val LANDSCAPE_FILE = "sidebar_landscape.jpg"

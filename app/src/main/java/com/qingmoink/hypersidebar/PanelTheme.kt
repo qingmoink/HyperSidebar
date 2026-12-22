@@ -1234,9 +1234,11 @@ internal class PanelTheme(
         nativeGpuAt = SystemClock.elapsedRealtime()
         if (!reportedNativeCallback) {
             reportedNativeCallback = true
-            Log.i(
-                ThemeEntry.TAG,
-                "native GPU callback captured: cpu=$cpu gpu=$gpu memory=$memory"
+            ModuleLogger.xposed(
+                LogEntryLevel.INFO,
+                "GPU",
+                "Native GPU callback captured: cpu=$cpu gpu=$gpu memory=$memory",
+                context = context
             )
         }
     }
@@ -1340,7 +1342,12 @@ internal class PanelTheme(
                         }
                         if (driver != null && driver.percent > 0.0 && driver.source != lastGpuSource) {
                             lastGpuSource = driver.source
-                            Log.i(ThemeEntry.TAG, "GPU sysfs source=${driver.source} value=${driver.percent}")
+                            ModuleLogger.xposed(
+                                LogEntryLevel.INFO,
+                                "GPU",
+                                "GPU sysfs source=${driver.source} value=${driver.percent}",
+                                context = context
+                            )
                         }
                         cachedGpuHadData = chosen != null && !chosen.isNaN()
                         cachedGpuHasSampled = true
@@ -1349,7 +1356,12 @@ internal class PanelTheme(
                     if (SidebarMetric.FAN in active) {
                         if (fan != null && fan.source != null && fan.source != lastFanSource) {
                             lastFanSource = fan.source
-                            Log.i(ThemeEntry.TAG, "Fan source=${fan.source} rpm=${fan.rpm} level=${fan.targetLevel}")
+                            ModuleLogger.xposed(
+                                LogEntryLevel.INFO,
+                                "Fan",
+                                "Fan source=${fan.source} rpm=${fan.rpm} level=${fan.targetLevel}",
+                                context = context
+                            )
                         }
                         cachedFanHadData = fan?.rpm != null
                         cachedFanHasSampled = true
@@ -1375,7 +1387,7 @@ internal class PanelTheme(
                 }
             }
         } catch (t: Throwable) {
-            Log.w(ThemeEntry.TAG, "telemetry poll failed", t)
+            ModuleLogger.xposed(LogEntryLevel.ERROR, "Telemetry", "Telemetry poll failed", t, context)
         }
     }
 

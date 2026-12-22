@@ -40,11 +40,18 @@ class PreviewProvider : ContentProvider() {
     ): Int = 0
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
-        if (method != METHOD_GET_CONFIG) return null
         if (!isTrustedCaller()) {
             throw SecurityException("untrusted caller")
         }
         val ctx = context ?: return null
+        if (method == METHOD_APPEND_XPOSED_LOGS) {
+            val lines = extras?.getStringArrayList(EXTRA_LOG_LINES)
+            if (!lines.isNullOrEmpty()) {
+                ModuleLogger.appendLinesDirect(ctx, LogChannel.XPOSED, lines)
+            }
+            return Bundle.EMPTY
+        }
+        if (method != METHOD_GET_CONFIG) return null
         val prefs = ctx.getSharedPreferences(CONFIG_PREFS, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_SYNCED, false)) return null
         return Bundle().apply {
@@ -63,6 +70,10 @@ class PreviewProvider : ContentProvider() {
             putString(
                 ThemePrefs.KEY_CHART_METRIC,
                 prefs.getString(ThemePrefs.KEY_CHART_METRIC, ChartMetric.DEFAULT.key)
+            )
+            putString(
+                ThemePrefs.KEY_LOG_LEVEL,
+                prefs.getString(ThemePrefs.KEY_LOG_LEVEL, LogOutputLevel.DEFAULT.key)
             )
             putBoolean(
                 ThemePrefs.KEY_BACKGROUND_ENABLED,
@@ -157,6 +168,8 @@ class PreviewProvider : ContentProvider() {
         const val PREFS = "captured_sidebar_meta"
         const val CONFIG_PREFS = "live_module_config"
         const val METHOD_GET_CONFIG = "get_config"
+        const val METHOD_APPEND_XPOSED_LOGS = "append_xposed_logs"
+        const val EXTRA_LOG_LINES = "log_lines"
         const val KEY_SYNCED = "_synced"
         const val CAPTURE_DIR = "captured"
         val CONTENT_URI: Uri = Uri.parse("content://$AUTHORITY")

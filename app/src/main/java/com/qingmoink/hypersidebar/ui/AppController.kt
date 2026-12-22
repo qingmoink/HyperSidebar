@@ -12,6 +12,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.qingmoink.hypersidebar.BackgroundMediaType
 import com.qingmoink.hypersidebar.ChartMetric
+import com.qingmoink.hypersidebar.LogEntryLevel
+import com.qingmoink.hypersidebar.LogOutputLevel
+import com.qingmoink.hypersidebar.ModuleLogger
 import com.qingmoink.hypersidebar.SidebarMetric
 import com.qingmoink.hypersidebar.ThemePrefs
 import com.qingmoink.hypersidebar.ThemeEntry
@@ -52,6 +55,8 @@ internal class AppController(private val context: Context) {
     var detailedCoreUsage by mutableStateOf(false)
         private set
     var chartMetric by mutableStateOf(ChartMetric.DEFAULT)
+        private set
+    var logOutputLevel by mutableStateOf(LogOutputLevel.DEFAULT)
         private set
     var backgroundEnabled by mutableStateOf(false)
         private set
@@ -101,6 +106,8 @@ internal class AppController(private val context: Context) {
         private set
 
     init {
+        ModuleLogger.initApp(context)
+        logOutputLevel = ModuleLogger.outputLevel
         connect()
         loadLocalPreviews()
         refreshCapturedPreviews()
@@ -116,8 +123,18 @@ internal class AppController(private val context: Context) {
                     try {
                         prefs = service.getRemotePreferences(ThemePrefs.GROUP)
                         readPreferences()
+                        ModuleLogger.app(
+                            LogEntryLevel.INFO,
+                            "XposedService",
+                            "Connected: ${service.frameworkName} ${service.frameworkVersion} (API ${service.apiVersion})"
+                        )
                     } catch (t: Throwable) {
-                        Log.w("PerfThemeApp", "remote preferences unavailable", t)
+                        ModuleLogger.app(
+                            LogEntryLevel.ERROR,
+                            "XposedService",
+                            "Remote preferences unavailable",
+                            t
+                        )
                         message = localized(
                             context,
                             "已连接 Xposed 服务，但读取模块设置失败",
@@ -132,6 +149,7 @@ internal class AppController(private val context: Context) {
                     if (this@AppController.service === service) {
                         this@AppController.service = null
                         prefs = null
+                        ModuleLogger.app(LogEntryLevel.WARN, "XposedService", "Xposed service disconnected")
                         message = localized(context, "Xposed 服务已断开", "Xposed service disconnected")
                     }
                 }
@@ -145,6 +163,8 @@ internal class AppController(private val context: Context) {
         visibleMetrics = SidebarMetric.parse(p.getString(ThemePrefs.KEY_VISIBLE_METRICS, null))
         detailedCoreUsage = p.getBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, false)
         chartMetric = ChartMetric.parse(p.getString(ThemePrefs.KEY_CHART_METRIC, null))
+        logOutputLevel = LogOutputLevel.parse(p.getString(ThemePrefs.KEY_LOG_LEVEL, null))
+        ModuleLogger.outputLevel = logOutputLevel
         backgroundEnabled = p.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false)
         backgroundOpacity = p.getFloat(
             ThemePrefs.KEY_BACKGROUND_OPACITY,
@@ -183,6 +203,7 @@ internal class AppController(private val context: Context) {
             .putString(ThemePrefs.KEY_VISIBLE_METRICS, SidebarMetric.encode(visibleMetrics))
             .putBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, detailedCoreUsage)
             .putString(ThemePrefs.KEY_CHART_METRIC, chartMetric.key)
+            .putString(ThemePrefs.KEY_LOG_LEVEL, logOutputLevel.key)
             .putBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, backgroundEnabled)
             .putFloat(ThemePrefs.KEY_BACKGROUND_OPACITY, backgroundOpacity)
             .putInt(ThemePrefs.KEY_BACKGROUND_REVISION, rev)
@@ -407,6 +428,17 @@ internal class AppController(private val context: Context) {
         writePrefs { it.putString(ThemePrefs.KEY_CHART_METRIC, value.key) }
     }
 
+    fun updateLogOutputLevel(value: LogOutputLevel) {
+        logOutputLevel = value
+        ModuleLogger.outputLevel = value
+        val local = context.getSharedPreferences(PreviewProvider.CONFIG_PREFS, Context.MODE_PRIVATE)
+        local.edit().putString(ThemePrefs.KEY_LOG_LEVEL, value.key).apply()
+        if (prefs != null) {
+            writePrefs { it.putString(ThemePrefs.KEY_LOG_LEVEL, value.key) }
+        }
+        ModuleLogger.app(LogEntryLevel.INFO, "LogConfig", "Log output level set to ${value.key}")
+    }
+
     fun resetMetricSettings() {
         visibleMetrics = SidebarMetric.DEFAULT_ENABLED
         detailedCoreUsage = false
@@ -441,8 +473,14 @@ internal class AppController(private val context: Context) {
             timeoutSeconds = 20L
         )
         val result = if (ok) {
+            ModuleLogger.app(LogEntryLevel.INFO, "RootTool", "Restarted ${ThemeEntry.TARGET_PACKAGE}")
             localized(context, "已重启手机管家", "Security Center restarted")
         } else {
+            ModuleLogger.app(
+                LogEntryLevel.ERROR,
+                "RootTool",
+                "Failed to restart ${ThemeEntry.TARGET_PACKAGE}: ${output.trim()}"
+            )
             localized(
                 context,
                 "重启失败：${output.trim().ifBlank { "未知错误" }}",
@@ -560,7 +598,7 @@ internal class AppController(private val context: Context) {
                 }
                 Result.success(Unit)
             } catch (t: Throwable) {
-                Log.w("PerfThemeApp", "import background failed", t)
+                ModuleLogger.app(LogEntryLevel.ERROR, "Background", "Import image background failed", t)
                 withContext(Dispatchers.Main) {
                     message = localized(
                         context,
@@ -666,7 +704,7 @@ internal class AppController(private val context: Context) {
             } catch (t: Throwable) {
                 runCatching { posterSource.delete() }
                 runCatching { videoSource.delete() }
-                Log.w("PerfThemeApp", "import cropped video background failed", t)
+                ModuleLogger.app(LogEntryLevel.ERROR, "Background", "Import video background failed", t)
                 withContext(Dispatchers.Main) {
                     message = localized(
                         context,

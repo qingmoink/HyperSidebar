@@ -206,7 +206,7 @@ private fun readSystemProperty(key: String): String? {
     }.getOrNull()
 }
 
-private fun Context.findActivity(): Activity? {
+internal fun Context.findActivity(): Activity? {
     var current: Context? = this
     while (current is ContextWrapper) {
         if (current is Activity) return current
@@ -215,7 +215,7 @@ private fun Context.findActivity(): Activity? {
     return current as? Activity
 }
 
-private val LocalPerfDark = staticCompositionLocalOf { true }
+internal val LocalPerfDark = staticCompositionLocalOf { true }
 
 private fun detailedDeviceModel(context: Context): String {
     val marketing = listOf(
@@ -531,6 +531,10 @@ private fun PerfThemeApp(
                 cardColors = cardColors,
                 onBack = { activeSubPage = SubPage.None }
             )
+            SubPage.LogViewer -> LogViewerPage(
+                cardColors = cardColors,
+                onBack = { activeSubPage = SubPage.None }
+            )
             SubPage.Customization -> CustomizationPage(
                 controller = controller,
                 cardColors = cardColors,
@@ -700,7 +704,8 @@ private fun PerfThemeApp(
                         onPredictiveBackChange = onPredictiveBackChange,
                         language = language,
                         onLanguageChange = onLanguageChange,
-                        onOpenCustomization = { activeSubPage = SubPage.Customization }
+                        onOpenCustomization = { activeSubPage = SubPage.Customization },
+                        onOpenLogViewer = { activeSubPage = SubPage.LogViewer }
                     )
                 }
                 else -> PageScaffold(
@@ -1340,11 +1345,13 @@ private fun SettingsPage(
     onPredictiveBackChange: (Boolean) -> Unit,
     language: AppLanguage,
     onLanguageChange: (AppLanguage) -> Unit,
-    onOpenCustomization: () -> Unit
+    onOpenCustomization: () -> Unit,
+    onOpenLogViewer: () -> Unit
 ) {
     val canEdit = controller.service != null
     val english = LocalAppEnglish.current
     val blurSupported = remember { isBarBlurSupported() }
+    var showIssueSheet by remember { mutableStateOf(false) }
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -1492,6 +1499,39 @@ private fun SettingsPage(
                     )
                 }
 
+                Spacer(Modifier.height(12.dp))
+                SmallTitle(
+                    text = tr("故障排查", "Troubleshooting"),
+                    insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                )
+                Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                    WindowDropdownPreference(
+                        title = tr("日志输出等级", "Log output level"),
+                        summary = logLevelLabel(controller.logOutputLevel, english),
+                        items = LogOutputLevel.entries.map { logLevelLabel(it, english) },
+                        selectedIndex = LogOutputLevel.entries.indexOf(controller.logOutputLevel),
+                        onSelectedIndexChange = { index ->
+                            controller.updateLogOutputLevel(LogOutputLevel.entries[index])
+                        }
+                    )
+                    ArrowPreference(
+                        title = tr("查看日志", "View logs"),
+                        summary = tr(
+                            "查看、筛选、导出与分享应用及 Xposed 日志",
+                            "View, filter, export, and share app and Xposed logs"
+                        ),
+                        onClick = onOpenLogViewer
+                    )
+                    ArrowPreference(
+                        title = tr("提交问题反馈", "Report an issue"),
+                        summary = tr(
+                            "附带设备信息与诊断日志前往 GitHub 提交 Issue",
+                            "Open GitHub Issues with device info and diagnostic logs"
+                        ),
+                        onClick = { showIssueSheet = true }
+                    )
+                }
+
                 val message = controller.message
                 if (message != null) {
                     Text(
@@ -1505,21 +1545,33 @@ private fun SettingsPage(
             }
         }
     }
+
+    GitHubIssueFeedbackSheet(
+        show = showIssueSheet,
+        cardColors = cardColors,
+        onDismiss = { showIssueSheet = false }
+    )
 }
 
 private enum class SubPage(val depth: Int) {
     None(0),
     Customization(1),
     License(1),
+    LogViewer(1),
     Metrics(2),
     Background(2);
 
     val parent: SubPage?
         get() = when (this) {
             None -> null
-            Customization, License -> None
+            Customization, License, LogViewer -> None
             Metrics, Background -> Customization
         }
+}
+
+private fun logLevelLabel(level: LogOutputLevel, english: Boolean): String = when (level) {
+    LogOutputLevel.NORMAL -> if (english) "General logs" else "一般日志"
+    LogOutputLevel.OFF -> if (english) "Disable log output" else "禁用日志输出"
 }
 
 @Composable

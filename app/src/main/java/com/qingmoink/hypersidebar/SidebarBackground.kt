@@ -255,7 +255,12 @@ internal object SidebarBackground {
                     runCatching { player.start() }
                 }
                 mp.setOnErrorListener { _, what, extra ->
-                    Log.w(ThemeEntry.TAG, "sidebar video playback error: what=$what extra=$extra")
+                    ModuleLogger.xposed(
+                        LogEntryLevel.ERROR,
+                        "Background",
+                        "Sidebar video playback error: what=$what extra=$extra",
+                        context = root.context
+                    )
                     if (state.videoSession === session) {
                         session.release()
                         state.videoSession = null
@@ -265,7 +270,13 @@ internal object SidebarBackground {
                 }
                 mp.prepareAsync()
             } catch (t: Throwable) {
-                Log.w(ThemeEntry.TAG, "sidebar video setup failed", t)
+                ModuleLogger.xposed(
+                    LogEntryLevel.ERROR,
+                    "Background",
+                    "Sidebar video setup failed",
+                    t,
+                    root.context
+                )
                 runCatching { pfd.close() }
                 if (state.videoSession === session) {
                     session.release()

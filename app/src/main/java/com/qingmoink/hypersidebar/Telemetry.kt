@@ -86,7 +86,8 @@ internal object Telemetry {
     private data class GpuNode(
         val path: String,
         val interval: Boolean = false,
-        val devfreq: Boolean = false
+        val devfreq: Boolean = false,
+        val multiColumn: Boolean = false
     )
 
     @Volatile
@@ -161,6 +162,9 @@ internal object Telemetry {
     private var gpuSysfsUnavailable: Boolean = false
 
     @Volatile
+    private var loggedGpuProbeSummary: Boolean = false
+
+    @Volatile
     private var socThermalFiles: List<File>? = null
 
     @Volatile
@@ -168,6 +172,18 @@ internal object Telemetry {
 
     @Volatile
     private var batteryThermalProbed: Boolean = false
+
+    @Volatile
+    private var loggedBatteryTempFailure: Boolean = false
+
+    @Volatile
+    private var loggedBatteryPowerFailure: Boolean = false
+
+    @Volatile
+    private var loggedCpuFallbackDiag: Boolean = false
+
+    @Volatile
+    private var loggedPingFailure: Boolean = false
 
     @Volatile
     private var cachedCoreCount: Int = 0
@@ -179,17 +195,27 @@ internal object Telemetry {
     private val coreStatLineRegex = Regex("""^cpu(\d+)\s+(.+)$""")
 
     private val gpuNodes = listOf(
+        // Qualcomm Adreno (KGSL)
         GpuNode(KGSL + "gpu_busy_percentage"),
         GpuNode(KGSL + "gpu_busy"),
         GpuNode(KGSL + "gpu_load"),
         GpuNode(KGSL + "devfreq/gpu/load"),
         GpuNode(KGSL + "devfreq/gpu/utilization"),
         GpuNode(KGSL + "devfreq/gpu/utilisation"),
+        // MediaTek Dimensity (GED / Mali / Immortalis)
+        GpuNode("/sys/module/ged/parameters/gpu_loading"),
+        GpuNode("/sys/kernel/ged/hal/gpu_utilization", multiColumn = true),
+        GpuNode("/sys/kernel/debug/ged/hal/gpu_utilization", multiColumn = true),
+        GpuNode("/proc/ged/hal/gpu_utilization", multiColumn = true),
+        GpuNode("/proc/mali/utilization", multiColumn = true),
+        GpuNode("/sys/devices/platform/13000000.mali/utilization", devfreq = true),
+        GpuNode("/sys/devices/platform/13000000.mali/gpu_utilization", devfreq = true),
+        // Generic / Exynos / ARM Mali
         GpuNode("/sys/kernel/gpu/gpu_busy"),
         GpuNode("/sys/kernel/gpu/gpu_utilization"),
-        GpuNode("/sys/class/misc/mali0/device/utilization"),
-        GpuNode("/sys/class/misc/mali0/device/utilisation"),
-        GpuNode("/sys/kernel/debug/gpu/gpu_utilization")
+        GpuNode("/sys/class/misc/mali0/device/utilization", devfreq = true),
+        GpuNode("/sys/class/misc/mali0/device/utilisation", devfreq = true),
+        GpuNode("/sys/kernel/debug/gpu/gpu_utilization", multiColumn = true)
     )
     private val intervalNodes = listOf(
         GpuNode(KGSL + "gpubusy", interval = true),
@@ -290,69 +316,247 @@ internal object Telemetry {
         }
 
         var zeroSample: GpuState? = null
+        val diagNotes = if (!loggedGpuProbeSummary) ArrayList<String>() else null
         for (node in gpuNodes) {
-            val sample = readGpuNode(node) ?: continue
+            val sample = readGpuNode(node, diagNotes) ?: continue
             if (sample.percent > 0.0) {
                 cachedGpuNode = node
+                logGpuProbeOutcome(sample, diagNotes)
                 return sample
             }
             if (zeroSample == null) zeroSample = sample
         }
-        readDevfreqGpuLoad()?.let { (node, sample) ->
+        readDevfreqGpuLoad(diagNotes)?.let { (node, sample) ->
             if (sample.percent > 0.0) {
                 cachedGpuNode = node
+                logGpuProbeOutcome(sample, diagNotes)
+                return sample
+            }
+            if (zeroSample == null) zeroSample = sample
+        }
+        readPlatformGpuLoad(diagNotes)?.let { (node, sample) ->
+            if (sample.percent > 0.0) {
+                cachedGpuNode = node
+                logGpuProbeOutcome(sample, diagNotes)
                 return sample
             }
             if (zeroSample == null) zeroSample = sample
         }
         for (node in intervalNodes) {
-            val sample = readGpuNode(node) ?: continue
+            val sample = readGpuNode(node, diagNotes) ?: continue
             if (sample.percent > 0.0) {
                 cachedGpuNode = node
+                logGpuProbeOutcome(sample, diagNotes)
                 return sample
             }
             if (zeroSample == null) zeroSample = sample
         }
         if (zeroSample == null) {
             gpuSysfsUnavailable = true
+            logGpuProbeOutcome(null, diagNotes)
+        } else {
+            logGpuProbeOutcome(zeroSample, diagNotes)
         }
         return zeroSample
     }
 
-    private fun readGpuNode(node: GpuNode): GpuState? {
-        val raw = readFileTextIfExists(File(node.path)) ?: return null
+    private fun logGpuProbeOutcome(selected: GpuState?, diagNotes: List<String>?) {
+        if (loggedGpuProbeSummary) return
+        loggedGpuProbeSummary = true
+        val details = diagNotes?.take(12)?.joinToString("; ").orEmpty()
+        if (selected != null) {
+            ModuleLogger.xposed(
+                LogEntryLevel.INFO,
+                "GPU",
+                "GPU sysfs probed: selected=${selected.source} value=${selected.percent}" +
+                    if (details.isNotEmpty()) " | notes=$details" else ""
+            )
+        } else {
+            val snapshot = collectGpuFailureSnapshot()
+            ModuleLogger.xposed(
+                LogEntryLevel.WARN,
+                "GPU",
+                buildString {
+                    append("No readable GPU sysfs node found")
+                    if (details.isNotEmpty()) append("\nprobed: $details")
+                    if (snapshot.isNotEmpty()) append("\n$snapshot")
+                }
+            )
+        }
+    }
+
+    /**
+     * Runs once only when all known GPU sysfs nodes fail. Lists candidate
+     * kernel directories/files so unfamiliar SoCs (e.g. MediaTek Dimensity)
+     * can be diagnosed directly from an exported Xposed log.
+     */
+    private fun collectGpuFailureSnapshot(): String {
+        val parts = ArrayList<String>()
+        val gpuNameHint = Regex("gpu|mali|mfg|kgsl|adreno|ged|pvr|g3d|img", RegexOption.IGNORE_CASE)
+
+        val devfreqEntries = runCatching {
+            File("/sys/class/devfreq").listFiles()?.map { it.name }?.sorted()?.take(24)
+        }.getOrNull()
+        if (!devfreqEntries.isNullOrEmpty()) {
+            parts.add("devfreq=${devfreqEntries.joinToString(",")}")
+        } else {
+            parts.add("devfreq=unreadable_or_empty")
+        }
+
+        val platformMatches = ArrayList<String>()
+        for (parent in listOf("/sys/devices/platform", "/sys/devices/platform/soc")) {
+            val dirs = runCatching { File(parent).listFiles() }.getOrNull() ?: continue
+            for (dir in dirs) {
+                if (!gpuNameHint.containsMatchIn(dir.name)) continue
+                val childAttrs = runCatching {
+                    dir.listFiles()
+                        ?.filter { it.isFile && (it.name.contains("load", true) || it.name.contains("util", true) || it.name.contains("busy", true) || it.name.contains("freq", true)) }
+                        ?.map { it.name }
+                        ?.sorted()
+                        ?.take(8)
+                }.getOrNull().orEmpty()
+                val label = if (childAttrs.isNotEmpty()) {
+                    "${dir.path}[${childAttrs.joinToString(",")}]"
+                } else {
+                    dir.path
+                }
+                platformMatches.add(label)
+                if (platformMatches.size >= 12) break
+            }
+            if (platformMatches.size >= 12) break
+        }
+        if (platformMatches.isNotEmpty()) {
+            parts.add("platformGpu=${platformMatches.joinToString("; ")}")
+        }
+
+        val gedDirs = listOf(
+            "/sys/module/ged/parameters",
+            "/sys/kernel/ged/hal",
+            "/proc/ged/hal",
+            "/proc/gpufreqv2",
+            "/proc/gpufreq",
+            "/proc/mali",
+            "/sys/kernel/gpu"
+        )
+        val gedSnapshot = ArrayList<String>()
+        for (dirPath in gedDirs) {
+            val dir = File(dirPath)
+            if (!runCatching { dir.exists() }.getOrDefault(false)) continue
+            val children = runCatching {
+                dir.listFiles()?.map { it.name }?.sorted()?.take(16)
+            }.getOrNull()
+            gedSnapshot.add(
+                if (children != null) "$dirPath=[${children.joinToString(",")}]"
+                else "$dirPath=exists_unreadable"
+            )
+        }
+        if (gedSnapshot.isNotEmpty()) {
+            parts.add("gedOrProc=${gedSnapshot.joinToString("; ")}")
+        }
+
+        val miscGpu = runCatching {
+            File("/sys/class/misc").listFiles()
+                ?.map { it.name }
+                ?.filter { gpuNameHint.containsMatchIn(it) }
+                ?.sorted()
+                ?.take(8)
+        }.getOrNull().orEmpty()
+        if (miscGpu.isNotEmpty()) {
+            parts.add("misc=${miscGpu.joinToString(",")}")
+        }
+
+        return parts.joinToString("\n")
+    }
+
+    private fun readGpuNode(node: GpuNode, diagNotes: MutableList<String>? = null): GpuState? {
+        val file = File(node.path)
+        val raw = readFileTextIfExists(file)
+        if (raw == null) {
+            if (diagNotes != null && runCatching { file.exists() }.getOrDefault(false)) {
+                diagNotes.add("${node.path}:unreadable")
+            }
+            return null
+        }
         val value = when {
             node.interval -> parseInterval(raw)
+            node.multiColumn -> parseMultiColumnGpuLoad(raw)
             node.devfreq -> parseDevfreqLoad(raw)
             else -> parsePercent(raw)
-        } ?: return null
+        }
+        if (value == null) {
+            diagNotes?.add("${node.path}:unparsed='${raw.trim().take(32)}'")
+            return null
+        }
+        diagNotes?.add("${node.path}=$value")
         return GpuState(value, node.path)
     }
 
     /**
-     * Many Adreno/Mali kernels expose a devfreq "load" attribute even when the
-     * kgsl busy-percentage counter is stuck at zero. Only directories whose
-     * names clearly identify a GPU are inspected so CPU/memory devfreq nodes
-     * are never used.
+     * Many Adreno/Mali/MediaTek kernels expose a devfreq load attribute even
+     * when primary counters are absent or stuck at zero. Matches Qualcomm
+     * (kgsl/adreno/3d0), ARM Mali (mali), and MediaTek (mfg/gpufreq) blocks.
      */
-    private fun readDevfreqGpuLoad(): Pair<GpuNode, GpuState>? {
+    private fun readDevfreqGpuLoad(diagNotes: MutableList<String>? = null): Pair<GpuNode, GpuState>? {
         var zero: Pair<GpuNode, GpuState>? = null
         val dirs = runCatching { File("/sys/class/devfreq").listFiles() }.getOrNull() ?: return null
         for (dir in dirs) {
             val name = dir.name.lowercase()
             if (!(name.contains("gpu") || name.contains("kgsl") ||
-                    name.contains("adreno") || name.contains("mali") || name.contains("3d0"))
+                    name.contains("adreno") || name.contains("mali") ||
+                    name.contains("3d0") || name.contains("mfg"))
             ) continue
-            for (file in listOf("load", "utilization", "utilisation")) {
+            for (file in listOf("load", "utilization", "utilisation", "gpu_loading", "gpu_utilization")) {
                 val path = dir.path + "/" + file
                 val node = GpuNode(path, devfreq = true)
-                val sample = readGpuNode(node) ?: continue
+                val sample = readGpuNode(node, diagNotes) ?: continue
                 val pair = node to sample
                 if (sample.percent > 0.0) return pair
                 if (zero == null) zero = pair
             }
         }
         return zero
+    }
+
+    /**
+     * Scans MediaTek/ARM platform GPU directories (e.g. /sys/devices/platform/13000000.mali
+     * or /sys/devices/platform/soc/*mali*/*mfg*) once during discovery.
+     */
+    private fun readPlatformGpuLoad(diagNotes: MutableList<String>? = null): Pair<GpuNode, GpuState>? {
+        var zero: Pair<GpuNode, GpuState>? = null
+        for (parent in listOf("/sys/devices/platform", "/sys/devices/platform/soc")) {
+            val dirs = runCatching { File(parent).listFiles() }.getOrNull() ?: continue
+            for (dir in dirs) {
+                if (!dir.isDirectory) continue
+                val name = dir.name.lowercase()
+                if (!(name.contains("mali") || name.contains("mfg") || name.contains("gpufreq"))) {
+                    continue
+                }
+                for (file in listOf("utilization", "utilisation", "gpu_utilization", "gpu_loading", "gpu_busy")) {
+                    val path = dir.path + "/" + file
+                    val node = GpuNode(path, multiColumn = true)
+                    val sample = readGpuNode(node, diagNotes) ?: continue
+                    val pair = node to sample
+                    if (sample.percent > 0.0) return pair
+                    if (zero == null) zero = pair
+                }
+            }
+        }
+        return zero
+    }
+
+    /**
+     * Parses MediaTek GED / Mali multi-column utilization strings such as:
+     * - "42 15 43" (Loading Block Idle -> 42%)
+     * - "gpu/cljs0/cljs1=42/42/0" (-> 42%)
+     * - "42@800000000Hz" or "42%" (-> 42%)
+     */
+    private fun parseMultiColumnGpuLoad(raw: String): Double? {
+        parseDevfreqLoad(raw)?.let { return it }
+        val trimmed = raw.trim()
+        val afterEq = trimmed.substringAfter('=', trimmed).trim()
+        val match = devfreqLoadRegex.find(afterEq) ?: return null
+        val value = match.groupValues[1].toDoubleOrNull() ?: return null
+        return value.takeIf { it in 0.0..100.0 }
     }
 
     private fun parseDevfreqLoad(raw: String): Double? {
@@ -395,7 +599,7 @@ internal object Telemetry {
      *    incurring zero IPC, reflection, or file I/O on subsequent polls.
      */
     fun readFan(context: Context? = null): FanState? {
-        return when (val source = resolveFanSource()) {
+        return when (val source = resolveFanSource(context)) {
             null -> null
             FanSource.None -> readFanFromOpticalSensorIfAvailable(context, targetLevel = null)
             is FanSource.ImiCharge -> readFanFromImiChargeWithFallback(source, context)
@@ -491,11 +695,17 @@ internal object Telemetry {
 
         if (!loggedZeroRpmWhileActive && level != null && level > 0) {
             loggedZeroRpmWhileActive = true
-            Log.i(
-                ThemeEntry.TAG,
-                "Fan RPM<100 while target_level=$level: fan_real_speed='${speedRaw?.trim()}' " +
-                    "fan_speed='${altRaw?.trim()}' sysfs=${sysfsFallback?.rpmFile?.path ?: "none"} " +
-                    "sysfsVal='${sysfsRaw?.trim()}' pwmDuty=$pwmDuty sensorAvailable=${fanSensor != null}"
+            val snapshot = collectFanFailureSnapshot(context)
+            ModuleLogger.xposed(
+                LogEntryLevel.WARN,
+                "Fan",
+                buildString {
+                    append("Fan RPM<100 while target_level=$level: fan_real_speed='${speedRaw?.trim()}' ")
+                    append("fan_speed='${altRaw?.trim()}' sysfs=${sysfsFallback?.rpmFile?.path ?: "none"} ")
+                    append("sysfsVal='${sysfsRaw?.trim()}' pwmDuty=$pwmDuty sensorAvailable=${fanSensor != null}")
+                    if (snapshot.isNotEmpty()) append("\n$snapshot")
+                },
+                context = context
             )
         }
         return null
@@ -573,9 +783,11 @@ internal object Telemetry {
 
         if (!loggedFanSensorActive) {
             loggedFanSensorActive = true
-            Log.i(
-                ThemeEntry.TAG,
-                "Fan optical sensor active: ${sensor.name} (${sensor.stringType}, rpm=$rpm)"
+            ModuleLogger.xposed(
+                LogEntryLevel.INFO,
+                "Fan",
+                "Fan optical sensor active: ${sensor.name} (${sensor.stringType}, rpm=$rpm)",
+                context = context
             )
         }
         return FanState(
@@ -604,9 +816,11 @@ internal object Telemetry {
             if (found != null) {
                 fanSensorManager = manager
                 fanSensor = found
-                Log.i(
-                    ThemeEntry.TAG,
-                    "Fan optical sensor discovered: ${found.name} (type=${found.type}, stringType=${found.stringType})"
+                ModuleLogger.xposed(
+                    LogEntryLevel.INFO,
+                    "Fan",
+                    "Fan optical sensor discovered: ${found.name} (type=${found.type}, stringType=${found.stringType})",
+                    context = appCtx
                 )
             }
             return found
@@ -623,7 +837,7 @@ internal object Telemetry {
         }
     }
 
-    private fun resolveFanSource(): FanSource? {
+    private fun resolveFanSource(context: Context? = null): FanSource? {
         fanSource?.let { return it }
         val now = SystemClock.elapsedRealtime()
         if (fanProbeAttempts > 0 && now - fanLastProbeAt < FAN_PROBE_RETRY_DELAY_MS) {
@@ -651,7 +865,16 @@ internal object Telemetry {
             // discovery pass and then lock the final result (Sysfs or None).
             if (imiClassMissing || fanProbeAttempts >= FAN_PROBE_MAX_ATTEMPTS) {
                 val resolved = probeSysfsFanSource() ?: FanSource.None.also {
-                    Log.i(ThemeEntry.TAG, "No fan hardware/source detected; fan telemetry polling disabled")
+                    val snapshot = collectFanFailureSnapshot(context)
+                    ModuleLogger.xposed(
+                        LogEntryLevel.WARN,
+                        "Fan",
+                        buildString {
+                            append("No fan IMiCharge/sysfs source detected (imiMissing=$imiClassMissing, attempts=$fanProbeAttempts)")
+                            if (snapshot.isNotEmpty()) append("\n$snapshot")
+                        },
+                        context = context
+                    )
                 }
                 fanSource = resolved
                 return resolved
@@ -659,6 +882,53 @@ internal object Telemetry {
 
             return null
         }
+    }
+
+    /**
+     * Runs once only when fan probing finds no valid RPM source. Lists candidate
+     * fan/pwm/hwmon paths and relevant Xiaomi/sync/hall sensors for remote diagnosis.
+     */
+    private fun collectFanFailureSnapshot(context: Context?): String {
+        val parts = ArrayList<String>()
+        val fanHint = Regex("fan|pwm|tach|xm_power|qcom-battery", RegexOption.IGNORE_CASE)
+        val sysMatches = ArrayList<String>()
+        for (root in listOf("/sys/class", "/sys/devices/platform/soc", "/sys/devices/platform/odm")) {
+            val entries = runCatching { File(root).listFiles() }.getOrNull() ?: continue
+            for (entry in entries) {
+                if (!fanHint.containsMatchIn(entry.name)) continue
+                val attrs = runCatching {
+                    entry.listFiles()?.map { it.name }?.sorted()?.take(10)
+                }.getOrNull().orEmpty()
+                sysMatches.add(
+                    if (attrs.isNotEmpty()) "${entry.path}[${attrs.joinToString(",")}]"
+                    else entry.path
+                )
+                if (sysMatches.size >= 10) break
+            }
+            if (sysMatches.size >= 10) break
+        }
+        if (sysMatches.isNotEmpty()) {
+            parts.add("fanSysfs=${sysMatches.joinToString("; ")}")
+        }
+
+        val ctx = context?.applicationContext ?: context
+        if (ctx != null) {
+            val sensorHint = Regex("fan|sync|hall|rpm|tach|back|motor|xiaomi", RegexOption.IGNORE_CASE)
+            val sensors = runCatching {
+                val sm = ctx.getSystemService(SensorManager::class.java)
+                sm?.getSensorList(Sensor.TYPE_ALL)
+                    ?.filter {
+                        sensorHint.containsMatchIn(it.name.orEmpty()) ||
+                            sensorHint.containsMatchIn(it.stringType.orEmpty())
+                    }
+                    ?.take(16)
+                    ?.map { "${it.name}(type=${it.type},str=${it.stringType})" }
+            }.getOrNull().orEmpty()
+            if (sensors.isNotEmpty()) {
+                parts.add("fanSensors=${sensors.joinToString("; ")}")
+            }
+        }
+        return parts.joinToString("\n")
     }
 
     private fun probeImiChargeFanSource(): Pair<FanSource.ImiCharge?, Boolean> {
@@ -904,24 +1174,59 @@ internal object Telemetry {
         synchronized(this) {
             socThermalFiles?.let { return it }
             val primary = ArrayList<File>()
+            val primaryTypes = ArrayList<String>()
             val secondary = ArrayList<File>()
+            val secondaryTypes = ArrayList<String>()
+            val allZoneNotes = ArrayList<String>()
             val dirs = runCatching { File("/sys/class/thermal").listFiles() }.getOrNull()
             dirs?.forEach { dir ->
                 if (!dir.name.startsWith("thermal_zone")) return@forEach
                 val type = readFileTextIfExists(File(dir, "type"))?.trim()?.lowercase()
-                    ?: return@forEach
-                if (isExcludedSocThermalType(type)) return@forEach
+                if (type == null) {
+                    if (allZoneNotes.size < 36) allZoneNotes.add("${dir.name}:type_unreadable")
+                    return@forEach
+                }
                 val tempFile = File(dir, "temp")
-                if (parseThermalCelsius(readFileTextIfExists(tempFile)) == null) return@forEach
+                val rawTemp = readFileTextIfExists(tempFile)?.trim()
+                val parsed = parseThermalCelsius(rawTemp)
+                if (allZoneNotes.size < 36) {
+                    allZoneNotes.add("$type=${rawTemp ?: "unreadable"}")
+                }
+                if (isExcludedSocThermalType(type)) return@forEach
+                if (parsed == null) return@forEach
 
                 when {
-                    isPrimarySocThermalType(type) -> primary.add(tempFile)
-                    isSecondarySocThermalType(type) -> secondary.add(tempFile)
+                    isPrimarySocThermalType(type) -> {
+                        primary.add(tempFile)
+                        primaryTypes.add(type)
+                    }
+                    isSecondarySocThermalType(type) -> {
+                        secondary.add(tempFile)
+                        secondaryTypes.add(type)
+                    }
                 }
             }
             val chosen = if (primary.isNotEmpty()) primary else secondary
+            val chosenTypes = if (primary.isNotEmpty()) primaryTypes else secondaryTypes
             socThermalFiles = chosen
-            Log.i(ThemeEntry.TAG, "SoC thermal zones locked: count=${chosen.size}")
+            if (chosen.isNotEmpty()) {
+                ModuleLogger.xposed(
+                    LogEntryLevel.INFO,
+                    "Thermal",
+                    "SoC thermal zones locked: count=${chosen.size} types=[${chosenTypes.take(10).joinToString(",")}]"
+                )
+            } else {
+                ModuleLogger.xposed(
+                    LogEntryLevel.WARN,
+                    "Thermal",
+                    buildString {
+                        append("No readable SoC thermal zones found (dirReadable=${dirs != null})")
+                        if (allZoneNotes.isNotEmpty()) {
+                            append("\nzones: ${allZoneNotes.joinToString("; ")}")
+                        }
+                    }
+                )
+            }
             return chosen
         }
     }
@@ -944,6 +1249,11 @@ internal object Telemetry {
             type == "soc-thermal" ||
             type == "soc_max" ||
             type == "mtktscpu" ||
+            type.startsWith("mtkts_cpu") ||
+            type.startsWith("cpu_big") ||
+            type.startsWith("cpu_mid") ||
+            type.startsWith("cpu_little") ||
+            type.startsWith("cpubig") ||
             type.contains("cpu_cluster") ||
             type.contains("big_cluster") ||
             type.contains("prime_cluster")
@@ -983,7 +1293,21 @@ internal object Telemetry {
             } else {
                 null
             }
-            fromBroadcast ?: readFallbackBatteryTempCelsius()
+            val resolved = fromBroadcast ?: readFallbackBatteryTempCelsius()
+            if (resolved == null && !loggedBatteryTempFailure) {
+                loggedBatteryTempFailure = true
+                val psDirs = runCatching {
+                    File("/sys/class/power_supply").listFiles()?.map { it.name }?.sorted()?.take(16)
+                }.getOrNull()?.joinToString(",") ?: "unreadable"
+                ModuleLogger.xposed(
+                    LogEntryLevel.WARN,
+                    "Battery",
+                    "Battery temp unavailable: intentNull=${intent == null}, extraTemp=$extraTemp, " +
+                        "fallbackFile=${batteryThermalFile?.path ?: "none"}, power_supply=[$psDirs]",
+                    context = context
+                )
+            }
+            resolved
         } else {
             null
         }
@@ -1038,22 +1362,27 @@ internal object Telemetry {
         val voltageV = when {
             rawVoltage > 100_000 -> rawVoltage / 1_000_000.0
             rawVoltage > 0 -> rawVoltage / 1_000.0
-            else -> return null
+            else -> {
+                logBatteryPowerFailureOnce(context, plugged, status, rawVoltage, Long.MIN_VALUE, Long.MIN_VALUE, "invalid_voltage")
+                return null
+            }
         }
 
         val bm = context.getSystemService(BatteryManager::class.java)
         var currentKnown = false
+        var rawNow = Long.MIN_VALUE
+        var rawAvg = Long.MIN_VALUE
         val currentUa = bm?.let {
-            val now = it.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
-            if (now != Long.MIN_VALUE && now != 0L) {
+            rawNow = it.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+            if (rawNow != Long.MIN_VALUE && rawNow != 0L) {
                 currentKnown = true
-                now
+                rawNow
             } else {
-                val avg = it.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)
-                if (avg != Long.MIN_VALUE && avg != 0L) {
+                rawAvg = it.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)
+                if (rawAvg != Long.MIN_VALUE && rawAvg != 0L) {
                     currentKnown = true
-                    avg
-                } else if (now == 0L || avg == 0L) {
+                    rawAvg
+                } else if (rawNow == 0L || rawAvg == 0L) {
                     currentKnown = true
                     0L
                 } else {
@@ -1063,12 +1392,16 @@ internal object Telemetry {
         } ?: Long.MIN_VALUE
 
         if (!currentKnown || currentUa == Long.MIN_VALUE) {
+            logBatteryPowerFailureOnce(context, plugged, status, rawVoltage, rawNow, rawAvg, "current_unavailable")
             val fullZero = if (charging && status == BatteryManager.BATTERY_STATUS_FULL) 0.0 else null
             return PowerSample(chargeOnlyWatts = fullZero, signedWatts = fullZero)
         }
 
         val currentA = abs(currentUa) / 1_000_000.0
-        val magnitudeW = (voltageV * currentA).takeIf { it in 0.0..300.0 } ?: return null
+        val magnitudeW = (voltageV * currentA).takeIf { it in 0.0..300.0 } ?: run {
+            logBatteryPowerFailureOnce(context, plugged, status, rawVoltage, rawNow, rawAvg, "power_out_of_range(${voltageV * currentA}W)")
+            return null
+        }
         val chargeOnly = if (charging) magnitudeW else null
         val signed = when {
             magnitudeW < 0.05 -> 0.0
@@ -1076,6 +1409,30 @@ internal object Telemetry {
             else -> -magnitudeW
         }
         return PowerSample(chargeOnlyWatts = chargeOnly, signedWatts = signed)
+    }
+
+    private fun logBatteryPowerFailureOnce(
+        context: Context,
+        plugged: Int,
+        status: Int,
+        rawVoltage: Int,
+        rawNow: Long,
+        rawAvg: Long,
+        reason: String
+    ) {
+        if (loggedBatteryPowerFailure) return
+        loggedBatteryPowerFailure = true
+        val sysVoltage = readFileTextIfExists(File("/sys/class/power_supply/battery/voltage_now"))?.trim()
+        val sysCurrent = readFileTextIfExists(File("/sys/class/power_supply/battery/current_now"))?.trim()
+        val sysAvg = readFileTextIfExists(File("/sys/class/power_supply/battery/current_avg"))?.trim()
+        ModuleLogger.xposed(
+            LogEntryLevel.WARN,
+            "Battery",
+            "Battery power unavailable ($reason): plugged=$plugged status=$status rawVoltage=$rawVoltage " +
+                "bmNow=$rawNow bmAvg=$rawAvg | sysfs voltage_now='${sysVoltage ?: "unreadable"}' " +
+                "current_now='${sysCurrent ?: "unreadable"}' current_avg='${sysAvg ?: "unreadable"}'",
+            context = context
+        )
     }
 
     private fun parseThermalCelsius(raw: String?): Double? {
@@ -1150,7 +1507,21 @@ internal object Telemetry {
     fun readCpuCoreUsages(): List<CpuCoreUsage> {
         val count = cpuCoreCount()
         readProcStatCoreUsages(count)?.let { return it }
-        return readCpuFreqFallbackUsages(count)
+        val fallback = readCpuFreqFallbackUsages(count)
+        if (!loggedCpuFallbackDiag) {
+            loggedCpuFallbackDiag = true
+            val readableCount = fallback.count { it.percent != null }
+            val procStatExists = runCatching { File("/proc/stat").exists() }.getOrDefault(false)
+            val cpu0Cur = readFileTextIfExists(File("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"))?.trim()
+            val cpu0Max = readFileTextIfExists(File("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq"))?.trim()
+            ModuleLogger.xposed(
+                if (readableCount == 0) LogEntryLevel.WARN else LogEntryLevel.INFO,
+                "CPU",
+                "/proc/stat unavailable (exists=$procStatExists); cpufreq fallback readable=$readableCount/$count " +
+                    "(cpu0 cur='${cpu0Cur ?: "unreadable"}', max='${cpu0Max ?: "unreadable"}')"
+            )
+        }
+        return fallback
     }
 
     private fun readProcStatCoreUsages(initialCoreCount: Int): List<CpuCoreUsage>? {
@@ -1303,8 +1674,17 @@ internal object Telemetry {
             return rtt
         }
 
-        return measureIcmpPingMs("119.29.29.29")
+        val icmp = measureIcmpPingMs("119.29.29.29")
             ?: measureIcmpPingMs("223.5.5.5")
+        if (icmp == null && !loggedPingFailure) {
+            loggedPingFailure = true
+            ModuleLogger.xposed(
+                LogEntryLevel.WARN,
+                "Ping",
+                "All TCP endpoints (${pingEndpoints.size}) and ICMP ping fallback failed"
+            )
+        }
+        return icmp
     }
 
     private fun measureTcpRttMs(endpoint: PingEndpoint): Double? {
