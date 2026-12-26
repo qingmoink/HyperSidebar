@@ -9,6 +9,7 @@ import android.content.res.Configuration
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -29,12 +30,14 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -52,6 +55,7 @@ import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -60,6 +64,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
@@ -92,10 +98,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
@@ -103,6 +111,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import java.io.File
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
@@ -114,7 +123,12 @@ import androidx.compose.ui.unit.TextUnit
 import com.qingmoink.hypersidebar.ui.AppController
 import com.qingmoink.hypersidebar.ui.BackgroundKind
 import com.qingmoink.hypersidebar.ui.CropActivity
+import com.qingmoink.hypersidebar.ui.GalleryItem
+import com.qingmoink.hypersidebar.ui.GalleryPickerActivity
 import com.qingmoink.hypersidebar.ui.MiuixPageTransition
+import com.qingmoink.hypersidebar.ui.VideoGalleryItem
+import com.qingmoink.hypersidebar.ui.VideoTrimHelper
+import com.qingmoink.hypersidebar.ui.extractPickerMediaId
 import com.qingmoink.hypersidebar.ui.PerfMiuixTheme
 import com.qingmoink.hypersidebar.ui.RuntimeStatus
 import com.qingmoink.hypersidebar.ui.AppThemeMode
@@ -136,14 +150,17 @@ import com.qingmoink.hypersidebar.ui.UpdateCheckResult
 import com.qingmoink.hypersidebar.ui.checkForUpdate
 import com.qingmoink.hypersidebar.ui.localized
 import com.qingmoink.hypersidebar.ui.tr
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Warning
 import androidx.core.view.WindowCompat
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
+import top.yukonga.miuix.kmp.basic.Checkbox
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.FloatingNavigationBar
@@ -167,6 +184,7 @@ import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.icon.extended.Cut
+import top.yukonga.miuix.kmp.icon.extended.Delete
 import top.yukonga.miuix.kmp.icon.extended.Folder
 import top.yukonga.miuix.kmp.icon.extended.Home
 import top.yukonga.miuix.kmp.icon.extended.Info
@@ -368,31 +386,88 @@ private fun PerfThemeApp(
     val scope = rememberCoroutineScope()
     var runtimeRefresh by remember { mutableStateOf(0) }
     var pendingKind by remember { mutableStateOf<BackgroundKind?>(null) }
+    var bgConflictPrompt by remember { mutableStateOf<BackgroundConflictPrompt?>(null) }
+    var renderedBgConflictPrompt by remember {
+        mutableStateOf<BackgroundConflictPrompt>(
+            BackgroundConflictPrompt.DisableSlideshowForVideo(BackgroundKind.PORTRAIT)
+        )
+    }
+    fun showBgConflict(prompt: BackgroundConflictPrompt?) {
+        if (prompt != null) renderedBgConflictPrompt = prompt
+        bgConflictPrompt = prompt
+    }
+    var oversizeVideoPrompt by remember { mutableStateOf<OversizeVideoPrompt?>(null) }
+    var renderedOversizeVideoPrompt by remember { mutableStateOf<OversizeVideoPrompt?>(null) }
+    fun showOversizeVideo(prompt: OversizeVideoPrompt?) {
+        if (prompt != null) renderedOversizeVideoPrompt = prompt
+        oversizeVideoPrompt = prompt
+    }
+    var reselectVideoTrigger by remember { mutableStateOf(0) }
 
     val cropLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        val kind = pendingKind
+        if (result.resultCode == CropActivity.RESULT_RESELECT && kind != null) {
+            reselectVideoTrigger++
+            return@rememberLauncherForActivityResult
+        }
         val data = result.data
         val path = data?.getStringExtra(CropActivity.EXTRA_PATH)
-        val kind = pendingKind
         if (result.resultCode == Activity.RESULT_OK && path != null && kind != null) {
             val isVideo = data.getBooleanExtra(CropActivity.EXTRA_IS_VIDEO, false)
             if (isVideo) {
                 val videoPath = data.getStringExtra(CropActivity.EXTRA_VIDEO_PATH)
                 val cropRect = VideoCropRect.parse(data.getStringExtra(CropActivity.EXTRA_VIDEO_CROP))
+                val replaceId = data.getStringExtra(CropActivity.EXTRA_REPLACE_ID)
                 if (videoPath != null) {
+                    val slideshowWasOn = controller.slideshowEnabledFor(kind)
                     scope.launch {
-                        controller.importCroppedVideo(kind, path, videoPath, cropRect)
+                        val res = controller.importCroppedVideo(
+                            kind = kind,
+                            posterCachePath = path,
+                            videoCachePath = videoPath,
+                            cropRect = cropRect,
+                            enableImmediately = !slideshowWasOn,
+                            replaceId = replaceId
+                        )
+                        if (res.isSuccess && replaceId == null && slideshowWasOn) {
+                            showBgConflict(BackgroundConflictPrompt.DisableSlideshowForVideo(kind))
+                        }
                     }
                 }
             } else {
-                scope.launch { controller.importCropped(kind, path) }
+                val sourcePath = data.getStringExtra(CropActivity.EXTRA_SOURCE_PATH)
+                val replaceId = data.getStringExtra(CropActivity.EXTRA_REPLACE_ID)
+                val sourceMediaId = data.getLongExtra(CropActivity.EXTRA_SOURCE_MEDIA_ID, -1L)
+                val sourceHash = data.getStringExtra(CropActivity.EXTRA_SOURCE_HASH)
+                val sourceSizeBytes = data.getLongExtra(CropActivity.EXTRA_SOURCE_SIZE, -1L)
+                scope.launch {
+                    controller.importCropped(
+                        kind = kind,
+                        cachePath = path,
+                        sourcePath = sourcePath,
+                        replaceId = replaceId,
+                        sourceMediaId = sourceMediaId,
+                        sourceHash = sourceHash,
+                        sourceSizeBytes = sourceSizeBytes
+                    )
+                }
             }
         }
     }
 
-    fun launchCrop(uri: android.net.Uri, kind: BackgroundKind, aspectRatio: Float) {
-        val isVideo = context.contentResolver.getType(uri)?.startsWith("video/") == true
+    fun launchCrop(
+        uri: Uri,
+        kind: BackgroundKind,
+        isVideo: Boolean,
+        replaceId: String? = null,
+        trimFirst: Boolean = false,
+        sourceMediaId: Long = -1L,
+        sourceHash: String? = null,
+        sourceSizeBytes: Long = -1L
+    ) {
+        val aspectRatio = controller.capturedAspectFor(kind) ?: kind.fallbackAspectRatio
         pendingKind = kind
         cropLauncher.launch(
             Intent(context, CropActivity::class.java)
@@ -401,30 +476,132 @@ private fun PerfThemeApp(
                 .putExtra(CropActivity.EXTRA_ASPECT, aspectRatio)
                 .putExtra(CropActivity.EXTRA_REAL_SIZE, controller.capturedSizeLabel(kind))
                 .putExtra(CropActivity.EXTRA_IS_VIDEO, isVideo)
+                .putExtra(CropActivity.EXTRA_TRIM_FIRST, trimFirst)
+                .apply {
+                    if (replaceId != null) putExtra(CropActivity.EXTRA_REPLACE_ID, replaceId)
+                    if (sourceMediaId > 0L) putExtra(CropActivity.EXTRA_SOURCE_MEDIA_ID, sourceMediaId)
+                    if (!sourceHash.isNullOrBlank()) putExtra(CropActivity.EXTRA_SOURCE_HASH, sourceHash)
+                    if (sourceSizeBytes > 0L) putExtra(CropActivity.EXTRA_SOURCE_SIZE, sourceSizeBytes)
+                }
         )
     }
 
-    val pickPortrait = rememberLauncherForActivityResult(
+    val pickSingleImage = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) {
-            launchCrop(
-                uri,
-                BackgroundKind.PORTRAIT,
-                controller.capturedAspectFor(BackgroundKind.PORTRAIT)
-                    ?: BackgroundKind.PORTRAIT.fallbackAspectRatio
-            )
+        val kind = pendingKind
+        if (uri != null && kind != null) {
+            scope.launch {
+                val fp = withContext(Dispatchers.IO) { controller.computeUriFingerprint(uri) }
+                launchCrop(
+                    uri = uri,
+                    kind = kind,
+                    isVideo = false,
+                    sourceMediaId = extractPickerMediaId(uri),
+                    sourceHash = fp?.hash,
+                    sourceSizeBytes = fp?.sizeBytes ?: -1L
+                )
+            }
         }
     }
-    val pickLandscape = rememberLauncherForActivityResult(
+    val pickMultipleImages = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(ThemePrefs.MAX_GALLERY_IMAGES)
+    ) { uris ->
+        val kind = pendingKind
+        if (kind != null && uris.isNotEmpty()) {
+            if (uris.size == 1) {
+                scope.launch {
+                    val uri = uris.first()
+                    val fp = withContext(Dispatchers.IO) { controller.computeUriFingerprint(uri) }
+                    launchCrop(
+                        uri = uri,
+                        kind = kind,
+                        isVideo = false,
+                        sourceMediaId = extractPickerMediaId(uri),
+                        sourceHash = fp?.hash,
+                        sourceSizeBytes = fp?.sizeBytes ?: -1L
+                    )
+                }
+            } else {
+                scope.launch { controller.importGalleryImages(kind, uris) }
+            }
+        }
+    }
+    var systemImagePickerFallbackTrigger by remember { mutableStateOf(0) }
+    val galleryPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val kind = pendingKind ?: return@rememberLauncherForActivityResult
+        if (result.resultCode == GalleryPickerActivity.RESULT_USE_SYSTEM_PICKER) {
+            systemImagePickerFallbackTrigger++
+            return@rememberLauncherForActivityResult
+        }
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            val uris = androidx.core.content.IntentCompat.getParcelableArrayListExtra(
+                data,
+                GalleryPickerActivity.EXTRA_SELECTED_URIS,
+                Uri::class.java
+            ).orEmpty()
+            val mediaIds = data.getLongArrayExtra(GalleryPickerActivity.EXTRA_SELECTED_MEDIA_IDS)
+                ?.toList()
+                .orEmpty()
+            if (uris.size == 1) {
+                scope.launch {
+                    val uri = uris.first()
+                    val mediaId = mediaIds.firstOrNull()?.takeIf { it > 0L }
+                        ?: extractPickerMediaId(uri)
+                    val fp = withContext(Dispatchers.IO) { controller.computeUriFingerprint(uri) }
+                    launchCrop(
+                        uri = uri,
+                        kind = kind,
+                        isVideo = false,
+                        sourceMediaId = mediaId,
+                        sourceHash = fp?.hash,
+                        sourceSizeBytes = fp?.sizeBytes ?: -1L
+                    )
+                }
+            } else if (uris.size > 1) {
+                scope.launch { controller.importGalleryImages(kind, uris, mediaIds) }
+            }
+        }
+    }
+    LaunchedEffect(systemImagePickerFallbackTrigger) {
+        val kind = pendingKind
+        if (systemImagePickerFallbackTrigger > 0 && kind != null) {
+            val remaining = ThemePrefs.MAX_GALLERY_IMAGES - controller.galleryFor(kind).size
+            if (remaining == 1) {
+                pickSingleImage.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            } else if (remaining > 1) {
+                pickMultipleImages.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            }
+        }
+    }
+    val pickVideo = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) {
-            launchCrop(
-                uri,
-                BackgroundKind.LANDSCAPE,
-                controller.capturedAspectFor(BackgroundKind.LANDSCAPE)
-                    ?: BackgroundKind.LANDSCAPE.fallbackAspectRatio
+        val kind = pendingKind
+        if (uri != null && kind != null) {
+            scope.launch {
+                val sizeBytes = withContext(Dispatchers.IO) {
+                    VideoTrimHelper.queryUriFileSize(context, uri)
+                }
+                if (sizeBytes > ThemePrefs.MAX_VIDEO_BYTES) {
+                    showOversizeVideo(OversizeVideoPrompt(uri = uri, kind = kind, sizeBytes = sizeBytes))
+                } else {
+                    launchCrop(uri, kind, isVideo = true, trimFirst = false)
+                }
+            }
+        }
+    }
+    LaunchedEffect(reselectVideoTrigger) {
+        if (reselectVideoTrigger > 0 && pendingKind != null) {
+            pickVideo.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
             )
         }
     }
@@ -463,8 +640,12 @@ private fun PerfThemeApp(
 
     var restartDialog by remember { mutableStateOf(RestartDialogState.Hidden) }
     var renderedRestartDialog by remember { mutableStateOf(RestartDialogState.Confirm) }
+    var selectedRestartPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
     var rootChecking by remember { mutableStateOf(false) }
     fun showRestartDialog(state: RestartDialogState) {
+        if (state == RestartDialogState.Confirm) {
+            selectedRestartPackages = emptySet()
+        }
         if (state != RestartDialogState.Hidden) {
             renderedRestartDialog = state
         }
@@ -500,10 +681,11 @@ private fun PerfThemeApp(
             }
         }
     }
-    fun executeScopeRestart() {
+    fun executeScopeRestart(packages: Set<String>) {
+        if (packages.isEmpty()) return
         showRestartDialog(RestartDialogState.Hidden)
         scope.launch {
-            val ok = controller.restartScopeWithRoot()
+            val ok = controller.restartScopeWithRoot(packages)
             runtimeRefresh++
             if (!ok) showRestartDialog(RestartDialogState.Failed)
         }
@@ -539,28 +721,103 @@ private fun PerfThemeApp(
                 controller = controller,
                 cardColors = cardColors,
                 onBack = { activeSubPage = SubPage.None },
+                onRestartClick = { requestRestartScope() },
                 onOpenMetricsSettings = { activeSubPage = SubPage.Metrics },
-                onOpenBackgroundSettings = { activeSubPage = SubPage.Background }
+                onOpenBackgroundSettings = { activeSubPage = SubPage.Background },
+                onOpenVideoBackgroundSettings = { activeSubPage = SubPage.VideoBackground },
+                onOpenSidebarStyleSettings = { activeSubPage = SubPage.SidebarStyle }
+            )
+            SubPage.SidebarStyle -> SidebarStylePage(
+                controller = controller,
+                cardColors = cardColors,
+                darkUi = LocalPerfDark.current,
+                onBack = { activeSubPage = SubPage.Customization },
+                onRestartClick = { requestRestartScope() }
+            )
+            SubPage.FeatureUnlock -> FeatureUnlockPage(
+                controller = controller,
+                cardColors = cardColors,
+                onBack = { activeSubPage = SubPage.None },
+                onRestartClick = { requestRestartScope() },
+                onOpenAudioEnhance = {
+                    controller.refreshNativeFeatures()
+                    activeSubPage = SubPage.AudioEnhanceUnlock
+                }
+            )
+            SubPage.AudioEnhanceUnlock -> AudioEnhanceUnlockPage(
+                controller = controller,
+                cardColors = cardColors,
+                onBack = { activeSubPage = SubPage.FeatureUnlock },
+                onRestartClick = { requestRestartScope() }
             )
             SubPage.Metrics -> MetricsSettingsPage(
                 controller = controller,
                 cardColors = cardColors,
-                onBack = { activeSubPage = SubPage.Customization }
+                onBack = { activeSubPage = SubPage.Customization },
+                onRestartClick = { requestRestartScope() }
             )
-            SubPage.Background -> BackgroundSettingsPage(
+            SubPage.Background, SubPage.VideoBackground -> BackgroundSettingsPage(
+                target = if (subPage == SubPage.VideoBackground) {
+                    SidebarTarget.VIDEO
+                } else {
+                    SidebarTarget.GAME
+                },
                 controller = controller,
                 cardColors = cardColors,
                 onBack = { activeSubPage = SubPage.Customization },
-                onPickPortrait = {
-                    pickPortrait.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                    )
+                onRestartClick = { requestRestartScope() },
+                onPickImages = { kind ->
+                    val remaining = ThemePrefs.MAX_GALLERY_IMAGES - controller.galleryFor(kind).size
+                    if (remaining > 0) {
+                        pendingKind = kind
+                        galleryPickerLauncher.launch(
+                            Intent(context, GalleryPickerActivity::class.java)
+                                .putExtra(GalleryPickerActivity.EXTRA_MAX_SELECT, remaining)
+                                .putExtra(
+                                    GalleryPickerActivity.EXTRA_ALREADY_MEDIA_IDS,
+                                    controller.importedMediaIdsFor(kind).toLongArray()
+                                )
+                                .putExtra(
+                                    GalleryPickerActivity.EXTRA_ALREADY_SIZES,
+                                    controller.importedSizesFor(kind).toLongArray()
+                                )
+                                .putStringArrayListExtra(
+                                    GalleryPickerActivity.EXTRA_ALREADY_HASHES,
+                                    ArrayList(controller.importedHashesFor(kind))
+                                )
+                        )
+                    }
                 },
-                onPickLandscape = {
-                    pickLandscape.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                    )
-                }
+                onRecropImage = { kind, item ->
+                    val source = item.sourceFile.takeIf { it.isFile } ?: item.cropFile
+                    if (source.isFile) {
+                        launchCrop(
+                            uri = Uri.fromFile(source),
+                            kind = kind,
+                            isVideo = false,
+                            replaceId = item.id
+                        )
+                    }
+                },
+                onPickVideo = { kind ->
+                    if (controller.videoGalleryFor(kind).size < ThemePrefs.MAX_GALLERY_VIDEOS) {
+                        pendingKind = kind
+                        pickVideo.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                        )
+                    }
+                },
+                onRecropVideo = { kind, item ->
+                    if (item.videoFile.isFile) {
+                        launchCrop(
+                            uri = Uri.fromFile(item.videoFile),
+                            kind = kind,
+                            isVideo = true,
+                            replaceId = item.id
+                        )
+                    }
+                },
+                onRequestConflictPrompt = { prompt -> showBgConflict(prompt) }
             )
             SubPage.None -> {
     val darkUi = LocalPerfDark.current
@@ -705,6 +962,10 @@ private fun PerfThemeApp(
                         language = language,
                         onLanguageChange = onLanguageChange,
                         onOpenCustomization = { activeSubPage = SubPage.Customization },
+                        onOpenFeatureUnlock = {
+                            controller.refreshNativeFeatures()
+                            activeSubPage = SubPage.FeatureUnlock
+                        },
                         onOpenLogViewer = { activeSubPage = SubPage.LogViewer }
                     )
                 }
@@ -727,11 +988,129 @@ private fun PerfThemeApp(
         }
     }
 
+    val oversizePromptData = renderedOversizeVideoPrompt
+    WindowDialog(
+        show = oversizeVideoPrompt != null && oversizePromptData != null,
+        title = tr("视频文件过大", "Video file too large"),
+        summary = if (oversizePromptData != null) {
+            val sizeText = VideoTrimHelper.formatSizeMb(oversizePromptData.sizeBytes)
+            tr(
+                "所选视频大小约 $sizeText，超过 50 MB 上限，需要裁剪片段后使用。",
+                "The selected video is $sizeText, exceeding the 50 MB limit. Trim a shorter clip or select another video."
+            )
+        } else {
+            ""
+        },
+        onDismissRequest = { showOversizeVideo(null) }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = {
+                    val prompt = oversizeVideoPrompt
+                    showOversizeVideo(null)
+                    if (prompt != null) {
+                        pendingKind = prompt.kind
+                        pickVideo.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                        )
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors()
+            ) {
+                Text(tr("重新选择", "Reselect"))
+            }
+            Button(
+                onClick = {
+                    val prompt = oversizeVideoPrompt
+                    showOversizeVideo(null)
+                    if (prompt != null) {
+                        launchCrop(
+                            uri = prompt.uri,
+                            kind = prompt.kind,
+                            isVideo = true,
+                            trimFirst = true
+                        )
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColorsPrimary()
+            ) {
+                Text(tr("裁剪", "Trim"))
+            }
+        }
+    }
+
+    val showBgConflictDialog = bgConflictPrompt != null
+    val bgConflictTitle = when (renderedBgConflictPrompt) {
+        is BackgroundConflictPrompt.DisableSlideshowForVideo ->
+            tr("关闭相册轮播？", "Disable album slideshow?")
+        is BackgroundConflictPrompt.DisableVideoForSlideshow ->
+            tr("关闭视频背景？", "Disable video background?")
+    }
+    val bgConflictSummary = when (renderedBgConflictPrompt) {
+        is BackgroundConflictPrompt.DisableSlideshowForVideo -> tr(
+            "当前已启用相册轮播，启用视频背景需先关闭相册轮播。",
+            "Album slideshow is currently enabled. Disable it to enable video background?"
+        )
+        is BackgroundConflictPrompt.DisableVideoForSlideshow -> tr(
+            "当前已启用视频背景，启用相册轮播需先关闭视频背景。",
+            "Video background is currently enabled. Disable it to enable album slideshow?"
+        )
+    }
+    WindowDialog(
+        show = showBgConflictDialog,
+        title = bgConflictTitle,
+        summary = bgConflictSummary,
+        onDismissRequest = { showBgConflict(null) }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = { showBgConflict(null) },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors()
+            ) {
+                Text(tr("取消", "Cancel"))
+            }
+            Button(
+                onClick = {
+                    val prompt = bgConflictPrompt
+                    showBgConflict(null)
+                    when (prompt) {
+                        is BackgroundConflictPrompt.DisableSlideshowForVideo ->
+                            controller.setVideoEnabled(
+                                kind = prompt.kind,
+                                enabled = true,
+                                disableSlideshowIfNeeded = true
+                            )
+                        is BackgroundConflictPrompt.DisableVideoForSlideshow ->
+                            controller.setSlideshowEnabled(
+                                kind = prompt.kind,
+                                enabled = true,
+                                disableVideoIfNeeded = true
+                            )
+                        null -> Unit
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColorsPrimary()
+            ) {
+                Text(tr("关闭", "Disable"))
+            }
+        }
+    }
+
     val showRestartDialog = restartDialog != RestartDialogState.Hidden
     val restartDialogTitle = when (renderedRestartDialog) {
         RestartDialogState.Checking -> tr("正在检查root权限", "Checking root access")
         RestartDialogState.NoRoot -> tr("未获取root权限", "Root access not granted")
-        RestartDialogState.Confirm -> tr("确认重启作用域应用？", "Restart scoped apps?")
+        RestartDialogState.Confirm -> tr("重启作用域应用", "Restart scoped apps")
         RestartDialogState.Failed -> tr("重启失败", "Restart failed")
         RestartDialogState.Hidden -> ""
     }
@@ -745,8 +1124,8 @@ private fun PerfThemeApp(
             "Restarting the scope requires root access, which is not available."
         )
         RestartDialogState.Confirm -> tr(
-            "重启后相关应用会暂时关闭，并在下次使用时重新启动。",
-            "Scoped apps will close temporarily and restart when used again."
+            "选择需要重启的应用",
+            "Select apps to restart"
         )
         RestartDialogState.Failed -> controller.message
             ?: tr("无法执行重启作用域命令", "Could not execute the scope restart command")
@@ -780,14 +1159,48 @@ private fun PerfThemeApp(
                 }
             }
             RestartDialogState.Confirm -> {
+                val restartTargets = buildList {
+                    add(tr("手机管家", "Security Center") to ThemeEntry.TARGET_PACKAGE)
+                    if (controller.joyoseScopeEnabled ||
+                        runCatching {
+                            context.packageManager.getPackageInfo(ThemeEntry.JOYOSE_PACKAGE, 0)
+                            true
+                        }.getOrDefault(false)
+                    ) {
+                        add("Joyose" to ThemeEntry.JOYOSE_PACKAGE)
+                    }
+                }
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = tr("手机管家", "Security Center"),
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = MiuixTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(top = 4.dp)
-                    )
+                    restartTargets.forEach { (appName, pkgName) ->
+                        val checked = pkgName in selectedRestartPackages
+                        val toggle = {
+                            selectedRestartPackages = if (checked) {
+                                selectedRestartPackages - pkgName
+                            } else {
+                                selectedRestartPackages + pkgName
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(onClick = toggle)
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                state = ToggleableState(checked),
+                                onClick = toggle
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                text = appName,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Normal,
+                                color = MiuixTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(14.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -801,7 +1214,8 @@ private fun PerfThemeApp(
                             Text(tr("取消", "Cancel"))
                         }
                         Button(
-                            onClick = { executeScopeRestart() },
+                            onClick = { executeScopeRestart(selectedRestartPackages) },
+                            enabled = selectedRestartPackages.isNotEmpty(),
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.buttonColorsPrimary()
                         ) {
@@ -1249,9 +1663,18 @@ private fun DeviceInfoCard(
     } else {
         tr("未连接", "Not connected")
     }
+    val selectedScopes = buildList {
+        if (runtime.scopeEnabled) add(tr("手机管家", "Security Center"))
+        if (runtime.joyoseScopeEnabled) add("Joyose")
+        if (runtime.systemScopeEnabled) add(tr("系统框架", "System Framework"))
+    }
     val scope = when {
         !runtime.serviceConnected -> tr("Xposed 未连接", "Xposed not connected")
-        runtime.scopeEnabled -> tr("已勾选手机管家", "Security Center selected")
+        selectedScopes.isNotEmpty() -> if (english) {
+            "${selectedScopes.joinToString(", ")} selected"
+        } else {
+            "已勾选${selectedScopes.joinToString("、")}"
+        }
         else -> tr("未勾选", "Not selected")
     }
     val target = when {
@@ -1346,6 +1769,7 @@ private fun SettingsPage(
     language: AppLanguage,
     onLanguageChange: (AppLanguage) -> Unit,
     onOpenCustomization: () -> Unit,
+    onOpenFeatureUnlock: () -> Unit,
     onOpenLogViewer: () -> Unit
 ) {
     val canEdit = controller.service != null
@@ -1412,8 +1836,34 @@ private fun SettingsPage(
                 Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
                     ArrowPreference(
                         title = tr("自定义选项", "Customization"),
-                        summary = tr("曲线图表、性能数据、背景自定义", "Curve chart, metrics, background"),
+                        summary = tr("曲线图表、性能数据、自定义背景", "Curve chart, metrics, custom background"),
                         onClick = onOpenCustomization
+                    )
+                }
+
+                Spacer(Modifier.height(12.dp))
+                SmallTitle(
+                    text = tr("限定功能", "Exclusive features"),
+                    insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                )
+                val unlockedCount = controller.unlockedFeatures.count {
+                    controller.featureState(it) == FeatureSupportState.UNLOCKABLE
+                }
+                Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                    ArrowPreference(
+                        title = tr("解锁限定功能", "Unlock exclusive features"),
+                        summary = if (unlockedCount > 0) {
+                            tr(
+                                "已启用 $unlockedCount 项解锁 · 游戏工具箱与视频工具箱",
+                                "$unlockedCount unlocked · Game Toolbox & Video Toolbox"
+                            )
+                        } else {
+                            tr(
+                                "游戏工具箱与视频工具箱机型限定功能",
+                                "Device-exclusive features for Game & Video Toolbox"
+                            )
+                        },
+                        onClick = onOpenFeatureUnlock
                     )
                 }
 
@@ -1556,16 +2006,21 @@ private fun SettingsPage(
 private enum class SubPage(val depth: Int) {
     None(0),
     Customization(1),
+    FeatureUnlock(1),
     License(1),
     LogViewer(1),
     Metrics(2),
-    Background(2);
+    Background(2),
+    VideoBackground(2),
+    SidebarStyle(2),
+    AudioEnhanceUnlock(2);
 
     val parent: SubPage?
         get() = when (this) {
             None -> null
-            Customization, License, LogViewer -> None
-            Metrics, Background -> Customization
+            Customization, FeatureUnlock, License, LogViewer -> None
+            Metrics, Background, VideoBackground, SidebarStyle -> Customization
+            AudioEnhanceUnlock -> FeatureUnlock
         }
 }
 
@@ -1579,8 +2034,11 @@ private fun CustomizationPage(
     controller: AppController,
     cardColors: top.yukonga.miuix.kmp.basic.CardColors,
     onBack: () -> Unit,
+    onRestartClick: () -> Unit,
     onOpenMetricsSettings: () -> Unit,
-    onOpenBackgroundSettings: () -> Unit
+    onOpenBackgroundSettings: () -> Unit,
+    onOpenVideoBackgroundSettings: () -> Unit,
+    onOpenSidebarStyleSettings: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val canEdit = controller.service != null
@@ -1611,6 +2069,15 @@ private fun CustomizationPage(
                         Icon(
                             imageVector = MiuixIcons.Back,
                             contentDescription = tr("返回", "Back"),
+                            tint = MiuixTheme.colorScheme.onSurface
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onRestartClick) {
+                        Icon(
+                            imageVector = MiuixIcons.Refresh,
+                            contentDescription = tr("重启作用域", "Restart scope"),
                             tint = MiuixTheme.colorScheme.onSurface
                         )
                     }
@@ -1695,11 +2162,15 @@ private fun CustomizationPage(
                         Spacer(Modifier.height(12.dp))
                         Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
                             ArrowPreference(
-                                title = tr("自定义背景设置", "Custom background settings"),
-                                summary = tr(
-                                    "效果预览、不透明度、竖屏/横屏图片",
-                                    "Preview, opacity, portrait and landscape images"
-                                ),
+                                title = tr("自定义游戏侧边栏背景", "Game sidebar background"),
+                                summary = if (controller.isSyncedToOther(SidebarTarget.GAME)) {
+                                    tr("已同步视频侧边栏设置", "Synced with Video Sidebar settings")
+                                } else {
+                                    tr(
+                                        "效果预览、横竖屏独立背景与不透明度",
+                                        "Preview, separate portrait/landscape background & opacity"
+                                    )
+                                },
                                 startAction = {
                                     Icon(
                                         imageVector = MiuixIcons.Photos,
@@ -1713,7 +2184,64 @@ private fun CustomizationPage(
                                 onClick = onOpenBackgroundSettings,
                                 enabled = canEdit
                             )
+                            ArrowPreference(
+                                title = tr("自定义视频侧边栏背景", "Video sidebar background"),
+                                summary = if (controller.isSyncedToOther(SidebarTarget.VIDEO)) {
+                                    tr("已同步游戏侧边栏设置", "Synced with Game Sidebar settings")
+                                } else {
+                                    tr(
+                                        "效果预览、横竖屏独立背景与不透明度",
+                                        "Preview, separate portrait/landscape background & opacity"
+                                    )
+                                },
+                                startAction = {
+                                    Icon(
+                                        imageVector = MiuixIcons.Photos,
+                                        contentDescription = null,
+                                        tint = MiuixTheme.colorScheme.onSurface,
+                                        modifier = Modifier
+                                            .padding(end = 6.dp)
+                                            .size(24.dp)
+                                    )
+                                },
+                                onClick = onOpenVideoBackgroundSettings,
+                                enabled = canEdit
+                            )
                         }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    SmallTitle(
+                        text = tr("文字、图标与颜色", "Text, icons & colors"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        val styleModeLabel = when (controller.sidebarStyleMode) {
+                            SidebarStyleMode.DEFAULT -> tr("原厂默认", "Stock default")
+                            SidebarStyleMode.DYNAMIC -> tr("自动动态取色", "Auto dynamic colors")
+                            SidebarStyleMode.CUSTOM -> tr("手动自定义", "Custom colors")
+                        }
+                        val styleSummary = if (controller.customFontEnabled && controller.customFontName.isNotEmpty()) {
+                            "$styleModeLabel · ${controller.customFontName}"
+                        } else {
+                            styleModeLabel
+                        }
+                        ArrowPreference(
+                            title = tr("侧边栏文字与图标样式", "Sidebar text & icon style"),
+                            summary = styleSummary,
+                            startAction = {
+                                Icon(
+                                    imageVector = MiuixIcons.Settings,
+                                    contentDescription = null,
+                                    tint = MiuixTheme.colorScheme.onSurface,
+                                    modifier = Modifier
+                                        .padding(end = 6.dp)
+                                        .size(22.dp)
+                                )
+                            },
+                            onClick = onOpenSidebarStyleSettings,
+                            enabled = canEdit
+                        )
                     }
 
                     Spacer(Modifier.height(12.dp))
@@ -1725,19 +2253,15 @@ private fun CustomizationPage(
                         controller.chartMetric != ChartMetric.DEFAULT ||
                             controller.detailedCoreUsage ||
                             controller.visibleMetrics != SidebarMetric.DEFAULT_ENABLED ||
-                            controller.backgroundEnabled ||
-                            controller.hasPortrait ||
-                            controller.hasLandscape ||
-                            kotlin.math.abs(
-                                controller.backgroundOpacity - ThemePrefs.DEFAULT_BACKGROUND_OPACITY
-                            ) > 0.005f
+                            controller.hasAnyCustomBackgroundChanges() ||
+                            controller.hasAnyCustomStyleChanges()
                         )
                     Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
                         ArrowPreference(
                             title = tr("恢复默认设置", "Reset to default settings"),
                             summary = tr(
-                                "恢复默认曲线图表、显示指标，并关闭和清除自定义背景",
-                                "Restore default curve chart and metrics, and disable/clear custom backgrounds"
+                                "恢复默认曲线图表、显示指标与自定义背景",
+                                "Restore default chart, metrics, and backgrounds"
                             ),
                             startAction = {
                                 Icon(
@@ -1797,6 +2321,708 @@ private fun CustomizationPage(
     }
 }
 
+private fun exclusiveFeatureTitle(feature: ExclusiveFeature, english: Boolean): String = when (feature) {
+    ExclusiveFeature.GAME_GUNSIGHT -> if (english) "Crosshair assist" else "准星辅助"
+    ExclusiveFeature.GAME_MACRO_BLACKLIST -> if (english) {
+        "Remove auto combo blacklist"
+    } else {
+        "移除自动连招黑名单"
+    }
+    ExclusiveFeature.GAME_AUDIO_WHITELIST -> if (english) {
+        "Unlock game audio whitelist"
+    } else {
+        "解锁游戏沉浸声白名单"
+    }
+    ExclusiveFeature.GAME_UPQ -> if (english) {
+        "Unlock UPQ ultra-clear rendering"
+    } else {
+        "解锁 UPQ 极清渲染"
+    }
+    ExclusiveFeature.GAME_VRS -> if (english) {
+        "Unlock VRS variable rate shading"
+    } else {
+        "解锁 VRS 可变速率着色"
+    }
+    ExclusiveFeature.GAME_GYRO_BOOST -> if (english) "Gyroscope boost" else "陀螺仪加速"
+    ExclusiveFeature.GAME_HDR -> if (english) {
+        "Unlock display style & Game HDR"
+    } else {
+        "解锁画面风格游戏HDR"
+    }
+    ExclusiveFeature.GAME_WILD_BOOST -> if (english) "Wild Boost" else "狂暴引擎"
+    ExclusiveFeature.GAME_DYNAMIC_PERFORMANCE -> if (english) "Dynamic performance" else "动态性能"
+    ExclusiveFeature.GAME_HANGUP -> if (english) "Screen-off gaming" else "息屏挂机"
+    ExclusiveFeature.GAME_AUTO_BRIGHTNESS_OPT -> if (english) "Auto-brightness protection" else "自动亮度保护"
+    ExclusiveFeature.GAME_WIFI_LOW_LATENCY -> if (english) "Wi-Fi low latency" else "Wi-Fi 低延迟"
+    ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM -> if (english) "Disable secondary SIM" else "屏蔽副卡"
+    ExclusiveFeature.VTB_HANGUP -> if (english) "Screen-off playback" else "息屏听剧"
+    ExclusiveFeature.VTB_DISPLAY_STYLE -> if (english) "Style" else "影像风格"
+    ExclusiveFeature.VTB_FULL_DISPLAY_STYLE -> if (english) "Full display styles" else "完整影像风格"
+    ExclusiveFeature.VTB_THEATRE_MODE -> if (english) "Theatre mode" else "影院模式"
+    ExclusiveFeature.VTB_DUAL_CORE_VISUAL -> if (english) "Dual-core visual" else "双芯视效"
+    ExclusiveFeature.VTB_FRC -> if (english) "Motion compensation" else "动态画面补偿"
+    ExclusiveFeature.VTB_SUPER_RES -> if (english) "Ultra-clear playback" else "极清播放"
+    ExclusiveFeature.VTB_VPP_AIE -> if (english) "Image contour enhancement" else "影像轮廓增强"
+    ExclusiveFeature.VTB_DOLBY_VISION -> if (english) "Dolby Vision" else "杜比视界"
+    ExclusiveFeature.VTB_AUDIO_DOLBY -> if (english) "Dolby Atmos" else "杜比全景声"
+    ExclusiveFeature.VTB_AUDIO_IMMERSIVE -> if (english) "Immersive sound" else "沉浸声"
+    ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING -> if (english) "Head tracking" else "头部追踪"
+    ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING_WHITELIST -> if (english) {
+        "Unlock head-tracking earbud whitelist"
+    } else {
+        "解锁头部追踪耳机白名单"
+    }
+    ExclusiveFeature.VTB_AUDIO_SURROUND_VOCAL -> if (english) "Surround & vocal enhancement" else "环绕与人声"
+}
+
+private fun exclusiveFeatureHardwareUnsupportedSummary(
+    feature: ExclusiveFeature,
+    english: Boolean
+): String = when (feature) {
+    ExclusiveFeature.GAME_MACRO_BLACKLIST -> if (english) {
+        "Auto combo is not supported on this device"
+    } else {
+        "当前设备不支持自动连招功能"
+    }
+    ExclusiveFeature.GAME_AUDIO_WHITELIST -> if (english) {
+        "Game audio effect engine not found on this device"
+    } else {
+        "当前设备不支持游戏沉浸声引擎"
+    }
+    ExclusiveFeature.GAME_UPQ -> if (english) {
+        "Joyose GPU Tuner service not found on this device"
+    } else {
+        "当前设备缺少 Joyose GPU 调优服务，不支持"
+    }
+    ExclusiveFeature.GAME_VRS -> if (english) {
+        "GPU hardware does not support VRS (requires Adreno 660+) or Joyose is missing"
+    } else {
+        "当前 GPU 硬件不支持可变速率着色（高通需 Adreno 660 及以上）或缺少 Joyose 服务"
+    }
+    ExclusiveFeature.GAME_GYRO_BOOST -> if (english) {
+        "No gyroscope sensor detected; hardware not supported"
+    } else {
+        "当前设备无陀螺仪传感器，硬件不支持"
+    }
+    ExclusiveFeature.GAME_HDR -> if (english) {
+        "System display feature service not found on this device"
+    } else {
+        "当前设备缺少显示色彩服务，不支持"
+    }
+    ExclusiveFeature.VTB_DUAL_CORE_VISUAL -> if (english) {
+        "No independent display chip detected; hardware not supported"
+    } else {
+        "当前设备无独显芯片，硬件不支持"
+    }
+    ExclusiveFeature.VTB_AUDIO_DOLBY -> if (english) {
+        "Dolby Atmos audio HAL/library not found on this device"
+    } else {
+        "当前设备缺少杜比音频组件，不支持"
+    }
+    ExclusiveFeature.VTB_AUDIO_IMMERSIVE -> if (english) {
+        "Requires Android 12L+ or system spatial audio framework"
+    } else {
+        "当前系统缺少空间音频框架，不支持"
+    }
+    ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING,
+    ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING_WHITELIST -> if (english) {
+        "System head-tracking audio framework not found"
+    } else {
+        "当前设备缺少头部追踪音频组件，不支持"
+    }
+    else -> if (english) {
+        "Hardware not supported on this device"
+    } else {
+        "当前设备硬件不支持"
+    }
+}
+
+private fun exclusiveFeatureSummary(feature: ExclusiveFeature, english: Boolean): String = when (feature) {
+    ExclusiveFeature.GAME_GUNSIGHT -> if (english) {
+        "Unlock Game Turbo crosshair overlay (restart scope to apply)"
+    } else {
+        "解锁游戏工具箱准星辅助浮窗，重启作用域后生效"
+    }
+    ExclusiveFeature.GAME_MACRO_BLACKLIST -> if (english) {
+        "Bypass local & cloud app blacklists for Auto Combo; takes effect immediately"
+    } else {
+        "解除自动连招本地及云控游戏黑名单（如王者、LOLM 等），即时生效"
+    }
+    ExclusiveFeature.GAME_AUDIO_WHITELIST -> if (english) {
+        "Bypass Game Immersive Sound (incl. BOSE) whitelist; reboot required"
+    } else {
+        "解除游戏沉浸声（含 BOSE 调音）白名单限制，需重启手机生效"
+    }
+    ExclusiveFeature.GAME_UPQ -> if (english) {
+        "Bypass UPQ device & cooler limits (Genshin & HSR only); restart Security Center & Joyose"
+    } else {
+        "解除 UPQ 极清渲染机型与背夹限制（仅原神、星铁可用），需重启手机管家与 Joyose 生效"
+    }
+    ExclusiveFeature.GAME_VRS -> if (english) {
+        "Unlock GPU custom panel & VRS whitelist (Snapdragon/MediaTek); restart Security Center & Joyose"
+    } else {
+        "开放 GPU 自定义与 VRS 白名单（适用未原生开启的骁龙/天玑），需重启手机管家与 Joyose 生效"
+    }
+    ExclusiveFeature.GAME_GYRO_BOOST -> if (english) {
+        "Unlock high-rate gyroscope boost for supported FPS games (restart scope)"
+    } else {
+        "解锁游戏工具箱陀螺仪加速入口（适用于支持陀螺仪的射击游戏），重启作用域后生效"
+    }
+    ExclusiveFeature.GAME_HDR -> if (english) {
+        "Unlock Game Turbo display styles (Vivid/Bright/Bright & Vivid) and Game HDR mode (restart scope)"
+    } else {
+        "解锁游戏画面风格（鲜艳/明亮/明艳）及游戏 HDR 画面模式，重启作用域后生效"
+    }
+    ExclusiveFeature.GAME_WILD_BOOST -> if (english) {
+        "Unlock Wild Boost / performance mode and bypass region restrictions (restart scope)"
+    } else {
+        "解锁狂暴引擎/狂暴模式并解除地区白名单限制，重启作用域后生效"
+    }
+    ExclusiveFeature.GAME_DYNAMIC_PERFORMANCE -> if (english) {
+        "Unlock dynamic performance switch in Competition settings (depends on Joyose)"
+    } else {
+        "解锁性能增强页动态性能开关（实际调度取决于系统温控配置），重启作用域后生效"
+    }
+    ExclusiveFeature.GAME_HANGUP -> if (english) {
+        "Restore screen-off gaming hangup entry in Game Turbo (restart scope to apply)"
+    } else {
+        "恢复游戏工具箱息屏挂机入口，重启作用域后生效"
+    }
+    ExclusiveFeature.GAME_AUTO_BRIGHTNESS_OPT -> if (english) {
+        "Unlock auto-brightness optimization and idle dimming protection (restart scope)"
+    } else {
+        "解锁自动亮度保护与游戏自动亮度优化开关，重启作用域后生效"
+    }
+    ExclusiveFeature.GAME_WIFI_LOW_LATENCY -> if (english) {
+        "Unlock Wi-Fi low-latency mode and network RPS optimization (restart scope)"
+    } else {
+        "解锁 Wi-Fi 低延迟模式与网络 RPS 调度优化，重启作用域后生效"
+    }
+    ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM -> if (english) {
+        "Unlock secondary SIM blocking during gameplay (restart scope to apply)"
+    } else {
+        "解锁游戏时屏蔽副卡功能开关，重启作用域后生效"
+    }
+    ExclusiveFeature.VTB_HANGUP -> if (english) {
+        "Restore screen-off audio playback in Video Toolbox (restart scope to apply)"
+    } else {
+        "恢复视频工具箱息屏听剧入口，重启作用域后生效"
+    }
+    ExclusiveFeature.VTB_DISPLAY_STYLE -> if (english) {
+        "Unlock Video Toolbox display style filters (restart scope to apply)"
+    } else {
+        "解锁视频工具箱影像风格滤镜，重启作用域后生效"
+    }
+    ExclusiveFeature.VTB_FULL_DISPLAY_STYLE -> if (english) {
+        "Disable OS3 simplified color mode to restore all 12 video style filters (restart scope)"
+    } else {
+        "解除系统精简色彩模式限制，恢复全部 12 种视频影像风格滤镜，重启作用域后生效"
+    }
+    ExclusiveFeature.VTB_THEATRE_MODE -> if (english) {
+        "Unlock Theatre Mode (3D LUT & cinema sound; hardware-dependent), restart scope"
+    } else {
+        "解锁影院模式（3D LUT 与影院音效），需硬件支持，重启作用域后生效"
+    }
+    ExclusiveFeature.VTB_DUAL_CORE_VISUAL -> if (english) {
+        "Unlock Dual-Core Visual via independent display chip (restart scope to apply)"
+    } else {
+        "解锁独显芯片双芯视效入口，重启作用域后生效"
+    }
+    ExclusiveFeature.VTB_FRC -> if (english) {
+        "Unlock MEMC motion compensation (requires VPP/driver support), restart scope"
+    } else {
+        "解锁视频动态画面补偿插帧，需底层算法支持，重启作用域后生效"
+    }
+    ExclusiveFeature.VTB_SUPER_RES -> if (english) {
+        "Unlock AI video super-resolution (requires media algorithm), restart scope"
+    } else {
+        "解锁极清播放（AI 视频超分），需底层算法支持，重启作用域后生效"
+    }
+    ExclusiveFeature.VTB_VPP_AIE -> if (english) {
+        "Unlock video contour enhancement (requires vendor VPP library), restart scope"
+    } else {
+        "解锁影像轮廓增强开关，需底层画质库支持，重启作用域后生效"
+    }
+    ExclusiveFeature.VTB_DOLBY_VISION -> if (english) {
+        "Unlock Dolby Vision toggle (requires display pipeline support), restart scope"
+    } else {
+        "解锁视频工具箱杜比视界开关，需显示管线支持，重启作用域后生效"
+    }
+    ExclusiveFeature.VTB_AUDIO_DOLBY -> if (english) {
+        "Unlock Dolby Atmos, dialog enhancer, and stereo expansion (restart scope)"
+    } else {
+        "解锁杜比全景声、对白增强与立体声扩展，重启作用域后生效"
+    }
+    ExclusiveFeature.VTB_AUDIO_IMMERSIVE -> if (english) {
+        "Unlock Xiaomi Immersive Sound / spatializer switch (restart scope)"
+    } else {
+        "解锁视频工具箱沉浸声开关，重启作用域后生效"
+    }
+    ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING -> if (english) {
+        "Unlock spatial audio head-tracking switch (requires compatible earphones)"
+    } else {
+        "解锁空间音频头部追踪开关（实际体验需兼容耳机），重启作用域后生效"
+    }
+    ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING_WHITELIST -> if (english) {
+        "Bypass head-tracking earbud model whitelist (requires HID head-tracking); restart scope"
+    } else {
+        "解除头部追踪的耳机型号白名单限制（需耳机支持头追协议），重启作用域后生效"
+    }
+    ExclusiveFeature.VTB_AUDIO_SURROUND_VOCAL -> if (english) {
+        "Unlock 3D surround, stereo surround, and vocal enhancement (restart scope)"
+    } else {
+        "解锁虚拟环绕声、立体声环绕与人声增强，重启作用域后生效"
+    }
+}
+
+@Composable
+private fun ExclusiveFeatureSwitchItem(
+    feature: ExclusiveFeature,
+    controller: AppController,
+    canEdit: Boolean,
+    english: Boolean
+) {
+    val state = controller.featureState(feature)
+    var showRebootHintDialog by remember { mutableStateOf(false) }
+    SwitchPreference(
+        checked = when (state) {
+            FeatureSupportState.NATIVE_SUPPORTED -> true
+            FeatureSupportState.HARDWARE_UNSUPPORTED,
+            FeatureSupportState.SUPERSEDED_BY_DUAL_DPU -> false
+            FeatureSupportState.UNLOCKABLE -> controller.isFeatureUnlocked(feature)
+        },
+        onCheckedChange = { checked ->
+            controller.updateFeatureUnlock(feature, checked)
+            if (checked &&
+                feature == ExclusiveFeature.GAME_AUDIO_WHITELIST &&
+                !controller.systemLoaded
+            ) {
+                showRebootHintDialog = true
+            }
+        },
+        title = exclusiveFeatureTitle(feature, english),
+        summary = when (state) {
+            FeatureSupportState.NATIVE_SUPPORTED ->
+                tr("当前设备原生已支持", "Natively supported on this device")
+            FeatureSupportState.HARDWARE_UNSUPPORTED ->
+                exclusiveFeatureHardwareUnsupportedSummary(feature, english)
+            FeatureSupportState.SUPERSEDED_BY_DUAL_DPU ->
+                tr(
+                    "当前设备已由双芯视效提供插帧功能",
+                    "Replaced by Dual-Core Visual on this device"
+                )
+            FeatureSupportState.UNLOCKABLE -> {
+                when (feature) {
+                    ExclusiveFeature.GAME_AUDIO_WHITELIST -> when {
+                        controller.systemLoaded -> tr(
+                            "系统框架已就绪，开启后所有游戏加速应用均可启用，即时生效",
+                            "System Framework ready; applies immediately to all Game Turbo games"
+                        )
+                        controller.systemScopeEnabled -> tr(
+                            "解除游戏沉浸声（含 BOSE 调音）白名单限制，请重启手机生效",
+                            "Bypass Game Immersive Sound (incl. BOSE) whitelist; reboot device to apply"
+                        )
+                        else -> exclusiveFeatureSummary(feature, english)
+                    }
+                    ExclusiveFeature.GAME_UPQ -> when {
+                        controller.joyoseLoaded -> tr(
+                            "Joyose 已就绪，解除 UPQ 机型与背夹限制（仅原神、星铁可用），重启手机管家生效",
+                            "Joyose ready; bypasses UPQ device & cooler limits (Genshin & HSR only), restart Security Center"
+                        )
+                        controller.joyoseScopeEnabled -> tr(
+                            "请点右上角重启手机管家与 Joyose 以启用 UPQ 解锁（仅原神、星铁可用）",
+                            "Tap restart scope for Security Center & Joyose to activate UPQ (Genshin & HSR only)"
+                        )
+                        else -> exclusiveFeatureSummary(feature, english)
+                    }
+                    ExclusiveFeature.GAME_VRS -> when {
+                        controller.joyoseLoaded -> tr(
+                            "Joyose 已就绪，扩展 VRS 白名单并开放 GPU 自定义，重启手机管家生效",
+                            "Joyose ready; expands VRS whitelist & GPU custom panel, restart Security Center"
+                        )
+                        controller.joyoseScopeEnabled -> tr(
+                            "请点右上角重启手机管家与 Joyose 以启用 VRS 解锁",
+                            "Tap restart scope for Security Center & Joyose to activate VRS"
+                        )
+                        else -> exclusiveFeatureSummary(feature, english)
+                    }
+                    else -> exclusiveFeatureSummary(feature, english)
+                }
+            }
+        },
+        enabled = state == FeatureSupportState.UNLOCKABLE && canEdit
+    )
+    WindowDialog(
+        show = showRebootHintDialog,
+        title = tr("需要重启手机生效", "Reboot required"),
+        summary = if (controller.systemScopeEnabled) {
+            tr(
+                "「解锁游戏沉浸声白名单」作用于系统框架，需要手动重启手机后才会生效。",
+                "\"Unlock game audio whitelist\" hooks System Framework and requires a manual device reboot to take effect."
+            )
+        } else {
+            tr(
+                "「解锁游戏沉浸声白名单」作用于系统框架，请先在 LSPosed 中确认已勾选「系统框架」，再手动重启手机生效。",
+                "\"Unlock game audio whitelist\" hooks System Framework. Make sure System Framework is enabled in LSPosed, then reboot your device manually."
+            )
+        },
+        onDismissRequest = { showRebootHintDialog = false }
+    ) {
+        Button(
+            onClick = { showRebootHintDialog = false },
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColorsPrimary()
+        ) {
+            Text(tr("我知道了", "Got it"))
+        }
+    }
+}
+
+@Composable
+private fun FeatureUnlockPage(
+    controller: AppController,
+    cardColors: top.yukonga.miuix.kmp.basic.CardColors,
+    onBack: () -> Unit,
+    onRestartClick: () -> Unit,
+    onOpenAudioEnhance: () -> Unit
+) {
+    val canEdit = controller.service != null
+    val english = LocalAppEnglish.current
+    val scrollBehavior = MiuixScrollBehavior()
+    val darkUi = LocalPerfDark.current
+    val topBackdrop = rememberBarBackdrop(LocalBarBlurEnabled.current)
+    var showResetDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        controller.refreshNativeFeatures()
+        controller.inspectRuntime()
+    }
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        topBar = {
+            TopAppBar(
+                title = tr("解锁限定功能", "Unlock exclusive features"),
+                modifier = barBlurModifier(
+                    backdrop = topBackdrop,
+                    dark = darkUi,
+                    target = BarBlurTarget.TopBar
+                ),
+                color = if (topBackdrop != null) {
+                    Color.Transparent
+                } else {
+                    MiuixTheme.colorScheme.surface
+                },
+                scrollBehavior = scrollBehavior,
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = MiuixIcons.Back,
+                            contentDescription = tr("返回", "Back"),
+                            tint = MiuixTheme.colorScheme.onSurface
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onRestartClick) {
+                        Icon(
+                            imageVector = MiuixIcons.Refresh,
+                            contentDescription = tr("重启作用域", "Restart scope"),
+                            tint = MiuixTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            )
+        },
+        contentWindowInsets = WindowInsets(0, 0, 0, 0)
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .barBackdropSource(topBackdrop)
+                .overScrollVertical()
+                .nestedScroll(scrollBehavior.nestedScrollConnection)
+                .navigationBarsPadding(),
+            contentPadding = innerPadding,
+            overscrollEffect = null
+        ) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    SmallTitle(
+                        text = tr("游戏工具箱", "Game Toolbox"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        ExclusiveFeature.GAME_FEATURES.forEach { feature ->
+                            ExclusiveFeatureSwitchItem(feature, controller, canEdit, english)
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    SmallTitle(
+                        text = tr("视频工具箱", "Video Toolbox"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        ExclusiveFeature.VIDEO_FEATURES.forEach { feature ->
+                            ExclusiveFeatureSwitchItem(feature, controller, canEdit, english)
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    val audioUnlockedCount = ExclusiveFeature.AUDIO_FEATURES.count { feature ->
+                        controller.featureState(feature) == FeatureSupportState.UNLOCKABLE &&
+                            controller.isFeatureUnlocked(feature)
+                    }
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        ArrowPreference(
+                            title = tr("音效增强", "Sound enhancement"),
+                            summary = if (audioUnlockedCount > 0) {
+                                tr(
+                                    "已解锁 $audioUnlockedCount 项 · 杜比全景声、沉浸声、头部追踪、环绕与人声",
+                                    "$audioUnlockedCount unlocked · Dolby Atmos, Immersive, Head tracking, Surround & vocal"
+                                )
+                            } else {
+                                tr(
+                                    "杜比全景声、沉浸声、头部追踪、环绕与人声",
+                                    "Dolby Atmos, Immersive sound, Head tracking, Surround & vocal"
+                                )
+                            },
+                            onClick = onOpenAudioEnhance
+                        )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    SmallTitle(
+                        text = tr("重置", "Reset"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                    val canReset = canEdit && controller.unlockedFeatures.isNotEmpty()
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        ArrowPreference(
+                            title = tr("恢复默认设置", "Reset to default settings"),
+                            summary = tr(
+                                "关闭所有手动解锁的限定功能开关",
+                                "Turn off all manually unlocked exclusive features"
+                            ),
+                            startAction = {
+                                Icon(
+                                    imageVector = MiuixIcons.Reset,
+                                    contentDescription = null,
+                                    tint = if (canReset) {
+                                        MiuixTheme.colorScheme.onSurface
+                                    } else {
+                                        MiuixTheme.colorScheme.disabledOnSecondaryVariant
+                                    },
+                                    modifier = Modifier
+                                        .padding(end = 6.dp)
+                                        .size(22.dp)
+                                )
+                            },
+                            onClick = { showResetDialog = true },
+                            enabled = canReset
+                        )
+                    }
+                    Spacer(Modifier.height(24.dp))
+                }
+            }
+        }
+    }
+
+    WindowDialog(
+        show = showResetDialog,
+        title = tr("恢复默认设置", "Reset to default settings"),
+        summary = tr(
+            "恢复默认配置将清除所有更改，确定继续吗？",
+            "Restoring default settings will clear all changes. Continue?"
+        ),
+        onDismissRequest = { showResetDialog = false }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = { showResetDialog = false },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors()
+            ) {
+                Text(tr("取消", "Cancel"))
+            }
+            Button(
+                onClick = {
+                    showResetDialog = false
+                    controller.resetFeatureUnlockSettings()
+                },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColorsPrimary()
+            ) {
+                Text(tr("恢复默认", "Reset"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioEnhanceUnlockPage(
+    controller: AppController,
+    cardColors: top.yukonga.miuix.kmp.basic.CardColors,
+    onBack: () -> Unit,
+    onRestartClick: () -> Unit
+) {
+    val canEdit = controller.service != null
+    val english = LocalAppEnglish.current
+    val scrollBehavior = MiuixScrollBehavior()
+    val darkUi = LocalPerfDark.current
+    val topBackdrop = rememberBarBackdrop(LocalBarBlurEnabled.current)
+    var showResetDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        controller.refreshNativeFeatures()
+        controller.inspectRuntime()
+    }
+
+    Scaffold(
+        modifier = Modifier.fillMaxSize(),
+        topBar = {
+            TopAppBar(
+                title = tr("音效增强", "Sound enhancement"),
+                modifier = barBlurModifier(
+                    backdrop = topBackdrop,
+                    dark = darkUi,
+                    target = BarBlurTarget.TopBar
+                ),
+                color = if (topBackdrop != null) {
+                    Color.Transparent
+                } else {
+                    MiuixTheme.colorScheme.surface
+                },
+                scrollBehavior = scrollBehavior,
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = MiuixIcons.Back,
+                            contentDescription = tr("返回", "Back"),
+                            tint = MiuixTheme.colorScheme.onSurface
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onRestartClick) {
+                        Icon(
+                            imageVector = MiuixIcons.Refresh,
+                            contentDescription = tr("重启作用域", "Restart scope"),
+                            tint = MiuixTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            )
+        },
+        contentWindowInsets = WindowInsets(0, 0, 0, 0)
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .barBackdropSource(topBackdrop)
+                .overScrollVertical()
+                .nestedScroll(scrollBehavior.nestedScrollConnection)
+                .navigationBarsPadding(),
+            contentPadding = innerPadding,
+            overscrollEffect = null
+        ) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    SmallTitle(
+                        text = tr("音效选项", "Audio options"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        ExclusiveFeature.AUDIO_FEATURES.forEach { feature ->
+                            ExclusiveFeatureSwitchItem(feature, controller, canEdit, english)
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    SmallTitle(
+                        text = tr("重置", "Reset"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                    val canReset = canEdit && ExclusiveFeature.AUDIO_FEATURES.any {
+                        controller.isFeatureUnlocked(it)
+                    }
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        ArrowPreference(
+                            title = tr("恢复默认设置", "Reset to default settings"),
+                            summary = tr(
+                                "关闭所有手动解锁的音效增强开关",
+                                "Turn off all manually unlocked audio enhancement features"
+                            ),
+                            startAction = {
+                                Icon(
+                                    imageVector = MiuixIcons.Reset,
+                                    contentDescription = null,
+                                    tint = if (canReset) {
+                                        MiuixTheme.colorScheme.onSurface
+                                    } else {
+                                        MiuixTheme.colorScheme.disabledOnSecondaryVariant
+                                    },
+                                    modifier = Modifier
+                                        .padding(end = 6.dp)
+                                        .size(22.dp)
+                                )
+                            },
+                            onClick = { showResetDialog = true },
+                            enabled = canReset
+                        )
+                    }
+                    Spacer(Modifier.height(24.dp))
+                }
+            }
+        }
+    }
+
+    WindowDialog(
+        show = showResetDialog,
+        title = tr("恢复默认设置", "Reset to default settings"),
+        summary = tr(
+            "恢复默认配置将清除所有更改，确定继续吗？",
+            "Restoring default settings will clear all changes. Continue?"
+        ),
+        onDismissRequest = { showResetDialog = false }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = { showResetDialog = false },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors()
+            ) {
+                Text(tr("取消", "Cancel"))
+            }
+            Button(
+                onClick = {
+                    showResetDialog = false
+                    controller.resetAudioFeatureUnlockSettings()
+                },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColorsPrimary()
+            ) {
+                Text(tr("恢复默认", "Reset"))
+            }
+        }
+    }
+}
+
 private fun chartMetricLabel(metric: ChartMetric, english: Boolean): String = when (metric) {
     ChartMetric.FPS -> if (english) "Frame rate (FPS)" else "帧率（FPS）"
     ChartMetric.SOC_TEMP -> if (english) "SoC temperature (°C)" else "SoC 温度（°C）"
@@ -1820,7 +3046,8 @@ private fun metricShortLabel(metric: SidebarMetric, english: Boolean): String = 
 private fun MetricsSettingsPage(
     controller: AppController,
     cardColors: top.yukonga.miuix.kmp.basic.CardColors,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onRestartClick: () -> Unit
 ) {
     val canEdit = controller.service != null
     val scrollBehavior = MiuixScrollBehavior()
@@ -1849,6 +3076,15 @@ private fun MetricsSettingsPage(
                         Icon(
                             imageVector = MiuixIcons.Back,
                             contentDescription = tr("返回", "Back"),
+                            tint = MiuixTheme.colorScheme.onSurface
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onRestartClick) {
+                        Icon(
+                            imageVector = MiuixIcons.Refresh,
+                            contentDescription = tr("重启作用域", "Restart scope"),
                             tint = MiuixTheme.colorScheme.onSurface
                         )
                     }
@@ -2025,25 +3261,79 @@ private fun MetricsSettingsPage(
     }
 }
 
+private data class OversizeVideoPrompt(
+    val uri: Uri,
+    val kind: BackgroundKind,
+    val sizeBytes: Long
+)
+
+private sealed interface BackgroundConflictPrompt {
+    val kind: BackgroundKind
+    data class DisableSlideshowForVideo(override val kind: BackgroundKind) : BackgroundConflictPrompt
+    data class DisableVideoForSlideshow(override val kind: BackgroundKind) : BackgroundConflictPrompt
+}
+
+private fun slideshowOrderLabel(order: SlideshowOrder, english: Boolean): String = when (order) {
+    SlideshowOrder.SEQUENTIAL -> if (english) "Sequential" else "顺序播放"
+    SlideshowOrder.RANDOM -> if (english) "Random" else "随机播放"
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BackgroundSettingsPage(
+    target: SidebarTarget,
     controller: AppController,
     cardColors: top.yukonga.miuix.kmp.basic.CardColors,
     onBack: () -> Unit,
-    onPickPortrait: () -> Unit,
-    onPickLandscape: () -> Unit
+    onRestartClick: () -> Unit,
+    onPickImages: (BackgroundKind) -> Unit,
+    onRecropImage: (BackgroundKind, GalleryItem) -> Unit,
+    onPickVideo: (BackgroundKind) -> Unit,
+    onRecropVideo: (BackgroundKind, VideoGalleryItem) -> Unit,
+    onRequestConflictPrompt: (BackgroundConflictPrompt) -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val english = LocalAppEnglish.current
+    val haptic = LocalHapticFeedback.current
     val canEdit = controller.service != null && !controller.busy
+    val isSyncedToOther = controller.isSyncedToOther(target)
+    val controlsEnabled = canEdit && !isSyncedToOther
+    val opacityEnabled = controller.service != null && !isSyncedToOther
     val scrollBehavior = MiuixScrollBehavior()
     val darkUi = LocalPerfDark.current
     val topBackdrop = rememberBarBackdrop(LocalBarBlurEnabled.current)
     val configuration = LocalConfiguration.current
-    var previewLandscape by remember {
+    var previewLandscape by remember(target) {
         mutableStateOf(
             configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         )
     }
+    var viewingItem by remember { mutableStateOf<GalleryItem?>(null) }
+    var renderedViewingItem by remember { mutableStateOf<GalleryItem?>(null) }
+    var viewingKind by remember { mutableStateOf(BackgroundKind.of(target, false)) }
+    fun openImageViewer(kind: BackgroundKind, item: GalleryItem) {
+        viewingKind = kind
+        renderedViewingItem = item
+        viewingItem = item
+    }
+
+    var viewingVideoItem by remember { mutableStateOf<VideoGalleryItem?>(null) }
+    var renderedViewingVideoItem by remember { mutableStateOf<VideoGalleryItem?>(null) }
+    var viewingVideoKind by remember { mutableStateOf(BackgroundKind.of(target, false)) }
+    fun openVideoViewer(kind: BackgroundKind, item: VideoGalleryItem) {
+        viewingVideoKind = kind
+        renderedViewingVideoItem = item
+        viewingVideoItem = item
+    }
+
+    var showResetDefaultDialog by remember { mutableStateOf(false) }
+    var showClearImagesDialog by remember { mutableStateOf(false) }
+    var showClearVideosDialog by remember { mutableStateOf(false) }
+    var showDeleteSelectedImagesDialog by remember { mutableStateOf(false) }
+    var showDeleteSelectedVideosDialog by remember { mutableStateOf(false) }
+    var showSyncConfirmDialog by remember { mutableStateOf(false) }
+    var pendingSyncEnable by remember { mutableStateOf(true) }
+
     LaunchedEffect(Unit) {
         while (true) {
             controller.refreshCapturedPreviews()
@@ -2051,11 +3341,58 @@ private fun BackgroundSettingsPage(
         }
     }
 
+    val activeKind = BackgroundKind.of(target, previewLandscape)
+    var imageSelectMode by remember(activeKind) { mutableStateOf(false) }
+    var selectedImageIds by remember(activeKind) { mutableStateOf<Set<String>>(emptySet()) }
+    var videoSelectMode by remember(activeKind) { mutableStateOf(false) }
+    var selectedVideoIds by remember(activeKind) { mutableStateOf<Set<String>>(emptySet()) }
+
+    LaunchedEffect(isSyncedToOther) {
+        if (isSyncedToOther) {
+            imageSelectMode = false
+            selectedImageIds = emptySet()
+            videoSelectMode = false
+            selectedVideoIds = emptySet()
+        }
+    }
+
+    val activeOpacity = controller.opacityFor(activeKind)
+    val activeGallery = controller.galleryFor(activeKind)
+    val activeGalleryItem = controller.activeGalleryItemFor(activeKind)
+    val activeSlideshowEnabled = controller.slideshowEnabledFor(activeKind)
+    val activeSlideshowOrder = controller.slideshowOrderFor(activeKind)
+    val activeVideoGallery = controller.videoGalleryFor(activeKind)
+    val activeVideoItem = controller.activeVideoItemFor(activeKind)
+    val activeHasVideo = controller.hasVideoFor(activeKind)
+    val activeVideoEnabled = controller.videoEnabledFor(activeKind)
+
+    LaunchedEffect(activeGallery) {
+        val valid = activeGallery.mapTo(HashSet()) { it.id }
+        val filtered = selectedImageIds.intersect(valid)
+        if (filtered != selectedImageIds) selectedImageIds = filtered
+        if (activeGallery.isEmpty()) imageSelectMode = false
+    }
+    LaunchedEffect(activeVideoGallery) {
+        val valid = activeVideoGallery.mapTo(HashSet()) { it.id }
+        val filtered = selectedVideoIds.intersect(valid)
+        if (filtered != selectedVideoIds) selectedVideoIds = filtered
+        if (activeVideoGallery.isEmpty()) videoSelectMode = false
+    }
+
+    val destructiveBg = if (darkUi) Color(0xFF472426) else Color(0xFFFCE4E4)
+    val destructiveFg = if (darkUi) Color(0xFFFF6B6B) else Color(0xFFD93025)
+    val selectRedAccent = if (darkUi) Color(0xFFFF5C5C) else Color(0xFFD93025)
+    val pageTitle = if (target == SidebarTarget.VIDEO) {
+        tr("自定义视频侧边栏背景", "Video sidebar background")
+    } else {
+        tr("自定义游戏侧边栏背景", "Game sidebar background")
+    }
+
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         topBar = {
             TopAppBar(
-                title = tr("自定义背景", "Custom background"),
+                title = pageTitle,
                 modifier = barBlurModifier(
                     backdrop = topBackdrop,
                     dark = darkUi,
@@ -2072,6 +3409,15 @@ private fun BackgroundSettingsPage(
                         Icon(
                             imageVector = MiuixIcons.Back,
                             contentDescription = tr("返回", "Back"),
+                            tint = MiuixTheme.colorScheme.onSurface
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onRestartClick) {
+                        Icon(
+                            imageVector = MiuixIcons.Refresh,
+                            contentDescription = tr("重启作用域", "Restart scope"),
                             tint = MiuixTheme.colorScheme.onSurface
                         )
                     }
@@ -2097,6 +3443,7 @@ private fun BackgroundSettingsPage(
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     BackgroundPreviewCard(
+                        target = target,
                         controller = controller,
                         cardColors = cardColors,
                         landscape = previewLandscape,
@@ -2105,71 +3452,561 @@ private fun BackgroundSettingsPage(
                     Spacer(Modifier.height(12.dp))
                     Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
                         SliderPreference(
-                            value = controller.backgroundOpacity,
-                            onValueChange = { controller.updateBackgroundOpacity(it) },
+                            value = activeOpacity,
+                            onValueChange = { controller.updateBackgroundOpacity(activeKind, it) },
                             modifier = Modifier.fillMaxWidth(),
                             title = tr("不透明度", "Opacity"),
-                            summary = "${(controller.backgroundOpacity * 100).roundToInt()}%",
-                            enabled = controller.service != null,
+                            summary = "${(activeOpacity * 100).roundToInt()}%",
+                            enabled = opacityEnabled,
                             valueRange = 0f..1f
                         )
                     }
+
                     Spacer(Modifier.height(12.dp))
+                    SmallTitle(
+                        text = tr("自定义图片", "Custom images"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+                    )
                     Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
-                        val portraitStatus = when {
-                            !controller.hasPortrait -> tr("未设置", "Not set")
-                            controller.portraitMediaType == BackgroundMediaType.VIDEO ->
-                                tr("已设置（视频）", "Set (Video)")
-                            else -> tr("已设置（图片）", "Set (Image)")
-                        }
-                        val landscapeStatus = when {
-                            !controller.hasLandscape -> tr("未设置", "Not set")
-                            controller.landscapeMediaType == BackgroundMediaType.VIDEO ->
-                                tr("已设置（视频）", "Set (Video)")
-                            else -> tr("已设置（图片）", "Set (Image)")
+                        val imageCountText = if (activeGallery.size >= ThemePrefs.MAX_GALLERY_IMAGES) {
+                            tr(
+                                "已达上限 ${activeGallery.size}/${ThemePrefs.MAX_GALLERY_IMAGES} 张",
+                                "Limit reached (${activeGallery.size}/${ThemePrefs.MAX_GALLERY_IMAGES})"
+                            )
+                        } else if (activeGallery.isNotEmpty()) {
+                            tr(
+                                "已上传 ${activeGallery.size}/${ThemePrefs.MAX_GALLERY_IMAGES} 张",
+                                "${activeGallery.size}/${ThemePrefs.MAX_GALLERY_IMAGES} uploaded"
+                            )
+                        } else {
+                            tr(
+                                "最多上传 ${ThemePrefs.MAX_GALLERY_IMAGES} 张",
+                                "Up to ${ThemePrefs.MAX_GALLERY_IMAGES} images"
+                            )
                         }
                         ArrowPreference(
-                            title = tr("竖屏侧边栏背景", "Portrait sidebar background"),
-                            summary = (
-                                controller.capturedSizeLabel(BackgroundKind.PORTRAIT)
-                                    ?.let { tr("真实 $it · ", "Real $it · ") }
-                                    ?: tr("未抓取真实尺寸 · ", "Real size not captured · ")
-                                ) + portraitStatus,
-                            startAction = {
-                                BackgroundThumb(
-                                    preview = controller.portraitPreview,
-                                    isVideo = controller.hasPortrait &&
-                                        controller.portraitMediaType == BackgroundMediaType.VIDEO
-                                )
-                            },
-                            onClick = onPickPortrait,
-                            enabled = canEdit
+                            title = tr("上传自定义图片", "Upload custom images"),
+                            summary = imageCountText,
+                            onClick = { onPickImages(activeKind) },
+                            enabled = controlsEnabled && activeGallery.size < ThemePrefs.MAX_GALLERY_IMAGES
                         )
-                        ArrowPreference(
-                            title = tr("横屏侧边栏背景", "Landscape sidebar background"),
-                            summary = (
-                                controller.capturedSizeLabel(BackgroundKind.LANDSCAPE)
-                                    ?.let { tr("真实 $it · ", "Real $it · ") }
-                                    ?: tr("未抓取真实尺寸 · ", "Real size not captured · ")
-                                ) + landscapeStatus,
-                            startAction = {
-                                BackgroundThumb(
-                                    preview = controller.landscapePreview,
-                                    isVideo = controller.hasLandscape &&
-                                        controller.landscapeMediaType == BackgroundMediaType.VIDEO
-                                )
+                        if (activeGallery.isNotEmpty()) {
+                            val thumbWidth = if (previewLandscape) 108.dp else 68.dp
+                            val thumbHeight = if (previewLandscape) 72.dp else 108.dp
+                            LazyRow(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .alpha(if (isSyncedToOther) 0.42f else 1f),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                itemsIndexed(
+                                    items = activeGallery,
+                                    key = { _, item -> item.id }
+                                ) { index, item ->
+                                    val isChecked = item.id in selectedImageIds
+                                    val isSelected = if (imageSelectMode) isChecked else item.id == activeGalleryItem?.id
+                                    val borderColor = when {
+                                        imageSelectMode && isChecked -> selectRedAccent
+                                        !imageSelectMode && isSelected -> MiuixTheme.colorScheme.primary
+                                        else -> MiuixTheme.colorScheme.outline.copy(alpha = 0.28f)
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .width(thumbWidth)
+                                            .height(thumbHeight)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(MiuixTheme.colorScheme.surfaceContainerHigh)
+                                            .border(
+                                                width = if (isSelected) 2.dp else 1.dp,
+                                                color = borderColor,
+                                                shape = RoundedCornerShape(12.dp)
+                                            )
+                                            .combinedClickable(
+                                                enabled = controlsEnabled,
+                                                onClick = {
+                                                    if (imageSelectMode) {
+                                                        val next = if (isChecked) {
+                                                            selectedImageIds - item.id
+                                                        } else {
+                                                            selectedImageIds + item.id
+                                                        }
+                                                        selectedImageIds = next
+                                                        if (next.isEmpty()) imageSelectMode = false
+                                                    } else {
+                                                        controller.selectActiveGalleryImage(activeKind, item.id)
+                                                    }
+                                                },
+                                                onLongClick = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    if (!imageSelectMode) {
+                                                        imageSelectMode = true
+                                                        selectedImageIds = setOf(item.id)
+                                                    } else if (!isChecked) {
+                                                        selectedImageIds = selectedImageIds + item.id
+                                                    }
+                                                }
+                                            )
+                                    ) {
+                                        val thumbBitmap = item.preview
+                                        if (thumbBitmap != null) {
+                                            Image(
+                                                bitmap = thumbBitmap.asImageBitmap(),
+                                                contentDescription = tr(
+                                                    "自定义背景图片 ${index + 1}",
+                                                    "Custom background image ${index + 1}"
+                                                ),
+                                                modifier = Modifier.fillMaxSize(),
+                                                contentScale = ContentScale.Crop
+                                            )
+                                        }
+                                        if (imageSelectMode && isChecked) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .background(Color(0x33000000))
+                                            )
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopStart)
+                                                .padding(5.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(
+                                                    if (!imageSelectMode && isSelected) {
+                                                        MiuixTheme.colorScheme.primary
+                                                    } else {
+                                                        Color(0x99000000)
+                                                    }
+                                                )
+                                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                text = "${index + 1}",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = Color.White
+                                            )
+                                        }
+                                        if (imageSelectMode) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .padding(5.dp)
+                                                    .size(20.dp)
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        if (isChecked) selectRedAccent else Color(0x66000000)
+                                                    )
+                                                    .border(
+                                                        width = 1.5.dp,
+                                                        color = if (isChecked) selectRedAccent else Color.White.copy(alpha = 0.85f),
+                                                        shape = CircleShape
+                                                    ),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                if (isChecked) {
+                                                    Text(
+                                                        text = "✓",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = Color.White
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (imageSelectMode) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            imageSelectMode = false
+                                            selectedImageIds = emptySet()
+                                        },
+                                        enabled = controlsEnabled,
+                                        modifier = Modifier.weight(1f),
+                                        colors = ButtonDefaults.buttonColors()
+                                    ) {
+                                        Text(tr("取消", "Cancel"))
+                                    }
+                                    Button(
+                                        onClick = { showDeleteSelectedImagesDialog = true },
+                                        enabled = controlsEnabled && selectedImageIds.isNotEmpty(),
+                                        modifier = Modifier.weight(1f),
+                                        colors = ButtonDefaults.buttonColors(
+                                            color = destructiveBg,
+                                            contentColor = destructiveFg
+                                        )
+                                    ) {
+                                        Text(
+                                            text = tr(
+                                                "删除 (${selectedImageIds.size})",
+                                                "Delete (${selectedImageIds.size})"
+                                            ),
+                                            color = destructiveFg
+                                        )
+                                    }
+                                }
+                            } else {
+                                Button(
+                                    onClick = {
+                                        activeGalleryItem?.let { openImageViewer(activeKind, it) }
+                                    },
+                                    enabled = controlsEnabled && activeGalleryItem != null,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 10.dp),
+                                    colors = ButtonDefaults.buttonColorsPrimary()
+                                ) {
+                                    Text(tr("编辑", "Edit"))
+                                }
+                            }
+                        }
+                        SwitchPreference(
+                            checked = activeSlideshowEnabled,
+                            onCheckedChange = { checked ->
+                                if (checked) {
+                                    if (activeVideoEnabled) {
+                                        onRequestConflictPrompt(
+                                            BackgroundConflictPrompt.DisableVideoForSlideshow(activeKind)
+                                        )
+                                    } else {
+                                        controller.setSlideshowEnabled(activeKind, true)
+                                    }
+                                } else {
+                                    controller.setSlideshowEnabled(activeKind, false)
+                                }
                             },
-                            onClick = onPickLandscape,
-                            enabled = canEdit
+                            title = tr("启用相册轮播", "Enable album slideshow"),
+                            summary = tr(
+                                "开启后每次打开侧边栏会切换一张图片",
+                                "Switches to another image each time the sidebar opens"
+                            ),
+                            enabled = controlsEnabled
                         )
                     }
+                    Spacer(Modifier.height(10.dp))
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        WindowDropdownPreference(
+                            title = tr("播放顺序", "Playback order"),
+                            summary = slideshowOrderLabel(activeSlideshowOrder, english),
+                            items = SlideshowOrder.entries.map { slideshowOrderLabel(it, english) },
+                            selectedIndex = SlideshowOrder.entries.indexOf(activeSlideshowOrder),
+                            onSelectedIndexChange = { idx ->
+                                controller.setSlideshowOrder(activeKind, SlideshowOrder.entries[idx])
+                            },
+                            enabled = controlsEnabled
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    DestructiveClearCard(
+                        cardColors = cardColors,
+                        title = tr("清空已上传的图片", "Clear uploaded images"),
+                        summary = if (activeGallery.isNotEmpty()) {
+                            tr(
+                                "清除当前方向已上传的 ${activeGallery.size} 张图片",
+                                "Remove all ${activeGallery.size} uploaded images for this orientation"
+                            )
+                        } else {
+                            tr("当前暂无已上传图片", "No uploaded images")
+                        },
+                        enabled = controlsEnabled && activeGallery.isNotEmpty(),
+                        darkUi = darkUi,
+                        onClick = { showClearImagesDialog = true }
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+                    SmallTitle(
+                        text = tr("自定义视频", "Custom video"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+                    )
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        val videoCountText = if (activeVideoGallery.size >= ThemePrefs.MAX_GALLERY_VIDEOS) {
+                            tr(
+                                "已达上限 ${activeVideoGallery.size}/${ThemePrefs.MAX_GALLERY_VIDEOS} 个",
+                                "Limit reached (${activeVideoGallery.size}/${ThemePrefs.MAX_GALLERY_VIDEOS})"
+                            )
+                        } else if (activeVideoGallery.isNotEmpty()) {
+                            tr(
+                                "已上传 ${activeVideoGallery.size}/${ThemePrefs.MAX_GALLERY_VIDEOS} 个",
+                                "${activeVideoGallery.size}/${ThemePrefs.MAX_GALLERY_VIDEOS} uploaded"
+                            )
+                        } else {
+                            tr(
+                                "最多上传 ${ThemePrefs.MAX_GALLERY_VIDEOS} 个",
+                                "Up to ${ThemePrefs.MAX_GALLERY_VIDEOS} videos"
+                            )
+                        }
+                        ArrowPreference(
+                            title = tr("上传自定义视频", "Upload custom video"),
+                            summary = videoCountText,
+                            onClick = { onPickVideo(activeKind) },
+                            enabled = controlsEnabled && activeVideoGallery.size < ThemePrefs.MAX_GALLERY_VIDEOS
+                        )
+                        if (activeVideoGallery.isNotEmpty()) {
+                            val thumbWidth = if (previewLandscape) 108.dp else 68.dp
+                            val thumbHeight = if (previewLandscape) 72.dp else 108.dp
+                            LazyRow(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .alpha(if (isSyncedToOther) 0.42f else 1f),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                itemsIndexed(
+                                    items = activeVideoGallery,
+                                    key = { _, item -> item.id }
+                                ) { index, item ->
+                                    val isChecked = item.id in selectedVideoIds
+                                    val isSelected = if (videoSelectMode) isChecked else item.id == activeVideoItem?.id
+                                    val borderColor = when {
+                                        videoSelectMode && isChecked -> selectRedAccent
+                                        !videoSelectMode && isSelected -> MiuixTheme.colorScheme.primary
+                                        else -> MiuixTheme.colorScheme.outline.copy(alpha = 0.28f)
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .width(thumbWidth)
+                                            .height(thumbHeight)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(MiuixTheme.colorScheme.surfaceContainerHigh)
+                                            .border(
+                                                width = if (isSelected) 2.dp else 1.dp,
+                                                color = borderColor,
+                                                shape = RoundedCornerShape(12.dp)
+                                            )
+                                            .combinedClickable(
+                                                enabled = controlsEnabled,
+                                                onClick = {
+                                                    if (videoSelectMode) {
+                                                        val next = if (isChecked) {
+                                                            selectedVideoIds - item.id
+                                                        } else {
+                                                            selectedVideoIds + item.id
+                                                        }
+                                                        selectedVideoIds = next
+                                                        if (next.isEmpty()) videoSelectMode = false
+                                                    } else {
+                                                        scope.launch {
+                                                            controller.selectActiveVideo(activeKind, item.id)
+                                                        }
+                                                    }
+                                                },
+                                                onLongClick = {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    if (!videoSelectMode) {
+                                                        videoSelectMode = true
+                                                        selectedVideoIds = setOf(item.id)
+                                                    } else if (!isChecked) {
+                                                        selectedVideoIds = selectedVideoIds + item.id
+                                                    }
+                                                }
+                                            )
+                                    ) {
+                                        val posterBmp = item.poster
+                                        if (posterBmp != null) {
+                                            Image(
+                                                bitmap = posterBmp.asImageBitmap(),
+                                                contentDescription = tr(
+                                                    "自定义背景视频 ${index + 1}",
+                                                    "Custom background video ${index + 1}"
+                                                ),
+                                                modifier = Modifier.fillMaxSize(),
+                                                contentScale = ContentScale.Crop
+                                            )
+                                        }
+                                        if (videoSelectMode && isChecked) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .background(Color(0x33000000))
+                                            )
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopStart)
+                                                .padding(5.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(
+                                                    if (!videoSelectMode && isSelected) {
+                                                        MiuixTheme.colorScheme.primary
+                                                    } else {
+                                                        Color(0x99000000)
+                                                    }
+                                                )
+                                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                text = "${index + 1}",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = Color.White
+                                            )
+                                        }
+                                        if (videoSelectMode) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .padding(5.dp)
+                                                    .size(20.dp)
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        if (isChecked) selectRedAccent else Color(0x66000000)
+                                                    )
+                                                    .border(
+                                                        width = 1.5.dp,
+                                                        color = if (isChecked) selectRedAccent else Color.White.copy(alpha = 0.85f),
+                                                        shape = CircleShape
+                                                    ),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                if (isChecked) {
+                                                    Text(
+                                                        text = "✓",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = Color.White
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.BottomEnd)
+                                                .padding(5.dp)
+                                                .clip(RoundedCornerShape(5.dp))
+                                                .background(Color(0x99000000))
+                                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                text = tr("视频", "VID"),
+                                                fontSize = 9.sp,
+                                                color = Color.White
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (videoSelectMode) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            videoSelectMode = false
+                                            selectedVideoIds = emptySet()
+                                        },
+                                        enabled = controlsEnabled,
+                                        modifier = Modifier.weight(1f),
+                                        colors = ButtonDefaults.buttonColors()
+                                    ) {
+                                        Text(tr("取消", "Cancel"))
+                                    }
+                                    Button(
+                                        onClick = { showDeleteSelectedVideosDialog = true },
+                                        enabled = controlsEnabled && selectedVideoIds.isNotEmpty(),
+                                        modifier = Modifier.weight(1f),
+                                        colors = ButtonDefaults.buttonColors(
+                                            color = destructiveBg,
+                                            contentColor = destructiveFg
+                                        )
+                                    ) {
+                                        Text(
+                                            text = tr(
+                                                "删除 (${selectedVideoIds.size})",
+                                                "Delete (${selectedVideoIds.size})"
+                                            ),
+                                            color = destructiveFg
+                                        )
+                                    }
+                                }
+                            } else {
+                                Button(
+                                    onClick = {
+                                        activeVideoItem?.let { openVideoViewer(activeKind, it) }
+                                    },
+                                    enabled = controlsEnabled && activeVideoItem != null,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 10.dp),
+                                    colors = ButtonDefaults.buttonColorsPrimary()
+                                ) {
+                                    Text(tr("编辑", "Edit"))
+                                }
+                            }
+                        }
+                        SwitchPreference(
+                            checked = activeVideoEnabled,
+                            onCheckedChange = { checked ->
+                                if (checked) {
+                                    if (activeSlideshowEnabled) {
+                                        onRequestConflictPrompt(
+                                            BackgroundConflictPrompt.DisableSlideshowForVideo(activeKind)
+                                        )
+                                    } else {
+                                        controller.setVideoEnabled(activeKind, true)
+                                    }
+                                } else {
+                                    controller.setVideoEnabled(activeKind, false)
+                                }
+                            },
+                            title = tr("启用视频背景", "Enable video background"),
+                            summary = if (activeHasVideo) {
+                                tr(
+                                    "开启后侧边栏将循环播放当前选中的视频背景",
+                                    "Loop the selected video behind the sidebar"
+                                )
+                            } else {
+                                tr(
+                                    "请先上传自定义视频",
+                                    "Upload a custom video first"
+                                )
+                            },
+                            enabled = controlsEnabled && activeHasVideo
+                        )
+                        SwitchPreference(
+                            checked = controller.videoResumePosition,
+                            onCheckedChange = { controller.updateVideoResumePosition(it) },
+                            title = tr("记忆上次播放位置", "Remember playback position"),
+                            summary = tr(
+                                "下次打开侧边栏时从上次关闭时的进度继续播放",
+                                "Resume video playback from where you last closed the sidebar"
+                            ),
+                            enabled = controlsEnabled && activeHasVideo && activeVideoEnabled
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    DestructiveClearCard(
+                        cardColors = cardColors,
+                        title = tr("清空已上传的视频", "Clear uploaded videos"),
+                        summary = if (activeVideoGallery.isNotEmpty()) {
+                            tr(
+                                "清除当前方向已上传的 ${activeVideoGallery.size} 个视频",
+                                "Remove all ${activeVideoGallery.size} uploaded videos for this orientation"
+                            )
+                        } else {
+                            tr("当前暂无已上传视频", "No uploaded videos")
+                        },
+                        enabled = controlsEnabled && activeVideoGallery.isNotEmpty(),
+                        darkUi = darkUi,
+                        onClick = { showClearVideosDialog = true }
+                    )
+
                     Spacer(Modifier.height(12.dp))
                     Button(
-                        onClick = {
-                            scope.launch { controller.resetBackground() }
-                        },
+                        onClick = { showResetDefaultDialog = true },
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = canEdit,
+                        enabled = controlsEnabled,
                         colors = ButtonDefaults.buttonColors(
                             color = MiuixTheme.colorScheme.surfaceContainerHigh,
                             contentColor = MiuixTheme.colorScheme.onSurface
@@ -2183,10 +4020,44 @@ private fun BackgroundSettingsPage(
                         Spacer(Modifier.width(6.dp))
                         Text(tr("恢复默认", "Reset to default"))
                     }
+
+                    Spacer(Modifier.height(14.dp))
+                    SmallTitle(
+                        text = tr("同步", "Sync"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+                    )
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        val syncTitle = if (target == SidebarTarget.GAME) {
+                            tr("同步视频侧边栏设置", "Sync Video Sidebar settings")
+                        } else {
+                            tr("同步游戏侧边栏设置", "Sync Game Sidebar settings")
+                        }
+                        val syncSummary = if (target == SidebarTarget.GAME) {
+                            tr(
+                                "开启后使用视频侧边栏的背景设置",
+                                "Use Video Sidebar background settings"
+                            )
+                        } else {
+                            tr(
+                                "开启后使用游戏侧边栏的背景设置",
+                                "Use Game Sidebar background settings"
+                            )
+                        }
+                        SwitchPreference(
+                            checked = isSyncedToOther,
+                            onCheckedChange = { wantEnable ->
+                                pendingSyncEnable = wantEnable
+                                showSyncConfirmDialog = true
+                            },
+                            title = syncTitle,
+                            summary = syncSummary,
+                            enabled = canEdit
+                        )
+                    }
                     Text(
                         text = tr(
-                            "支持图片与视频，裁切比例跟随抓取到的真实侧边栏宽高比；未抓到对应方向时暂用默认比例。",
-                            "Supports images and videos. The crop ratio follows the captured real sidebar ratio; if that orientation is not captured, the default ratio is used."
+                            "左右滑动上方预览卡片可切换竖屏与横屏设置；图片与视频均支持最多保存 20 个，恢复默认仅恢复默认背景不会删除已上传媒体。",
+                            "Swipe the preview card to switch portrait and landscape settings. Up to 20 images and 20 videos can be saved; restoring default keeps uploaded media."
                         ),
                         fontSize = 12.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -2206,15 +4077,579 @@ private fun BackgroundSettingsPage(
             }
         }
     }
+
+    val dialogItem = renderedViewingItem
+    val fullPreviewBitmap = remember(dialogItem?.id, controller.backgroundRevision) {
+        val file = dialogItem?.cropFile
+        if (file != null && file.isFile) {
+            runCatching {
+                val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeFile(file.absolutePath, opts)
+                var sample = 1
+                while (opts.outWidth / sample > 1200 || opts.outHeight / sample > 1200) sample *= 2
+                android.graphics.BitmapFactory.decodeFile(
+                    file.absolutePath,
+                    android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+                )
+            }.getOrNull() ?: dialogItem.preview
+        } else {
+            dialogItem?.preview
+        }
+    }
+    WindowDialog(
+        show = viewingItem != null && dialogItem != null,
+        title = tr("图片预览", "Image preview"),
+        onDismissRequest = { viewingItem = null }
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            if (fullPreviewBitmap != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 160.dp, max = 360.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF141518)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Image(
+                        bitmap = fullPreviewBitmap.asImageBitmap(),
+                        contentDescription = tr("已上传图片大图预览", "Uploaded image full preview"),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp),
+                        contentScale = ContentScale.Fit
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                val deleteBg = if (darkUi) Color(0xFF472426) else Color(0xFFFCE4E4)
+                val deleteFg = if (darkUi) Color(0xFFFF6B6B) else Color(0xFFD93025)
+                Button(
+                    onClick = {
+                        val target = viewingItem
+                        viewingItem = null
+                        if (target != null) {
+                            scope.launch { controller.deleteGalleryImage(viewingKind, target.id) }
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(
+                        color = deleteBg,
+                        contentColor = deleteFg
+                    )
+                ) {
+                    Text(
+                        text = tr("删除", "Delete"),
+                        color = deleteFg
+                    )
+                }
+                Button(
+                    onClick = {
+                        val target = viewingItem
+                        viewingItem = null
+                        if (target != null) {
+                            onRecropImage(viewingKind, target)
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColorsPrimary()
+                ) {
+                    Text(tr("重新裁剪", "Re-crop"))
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = { viewingItem = null },
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors()
+            ) {
+                Text(tr("关闭", "Close"))
+            }
+        }
+    }
+
+    val dialogVideoItem = renderedViewingVideoItem
+    WindowDialog(
+        show = viewingVideoItem != null && dialogVideoItem != null,
+        title = tr("视频预览", "Video preview"),
+        onDismissRequest = { viewingVideoItem = null }
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            if (dialogVideoItem != null && dialogVideoItem.videoFile.isFile) {
+                val aspect = controller.capturedAspectFor(viewingVideoKind)
+                    ?: viewingVideoKind.fallbackAspectRatio
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 160.dp, max = 340.dp)
+                        .aspectRatio(aspect.coerceIn(0.45f, 2.2f))
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF141518)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    LoopingVideoPreview(
+                        videoFile = dialogVideoItem.videoFile,
+                        poster = dialogVideoItem.poster,
+                        opacity = 1f,
+                        cropRect = dialogVideoItem.cropRect,
+                        revision = controller.backgroundRevision,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                val deleteBg = if (darkUi) Color(0xFF472426) else Color(0xFFFCE4E4)
+                val deleteFg = if (darkUi) Color(0xFFFF6B6B) else Color(0xFFD93025)
+                Button(
+                    onClick = {
+                        val target = viewingVideoItem
+                        viewingVideoItem = null
+                        if (target != null) {
+                            scope.launch { controller.deleteVideoGalleryItem(viewingVideoKind, target.id) }
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(
+                        color = deleteBg,
+                        contentColor = deleteFg
+                    )
+                ) {
+                    Text(
+                        text = tr("删除", "Delete"),
+                        color = deleteFg
+                    )
+                }
+                Button(
+                    onClick = {
+                        val target = viewingVideoItem
+                        viewingVideoItem = null
+                        if (target != null) {
+                            onRecropVideo(viewingVideoKind, target)
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColorsPrimary()
+                ) {
+                    Text(tr("重新裁剪", "Re-crop"))
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = { viewingVideoItem = null },
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors()
+            ) {
+                Text(tr("关闭", "Close"))
+            }
+        }
+    }
+
+    WindowDialog(
+        show = showResetDefaultDialog,
+        title = tr("恢复默认背景？", "Restore default background?"),
+        summary = tr(
+            "将恢复${activeKind.label(false)}默认背景与默认不透明度，不会清空已上传的图片和视频。",
+            "Restores the default ${activeKind.label(true).lowercase()} background and opacity without deleting uploaded images or videos."
+        ),
+        onDismissRequest = { showResetDefaultDialog = false }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = { showResetDefaultDialog = false },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors()
+            ) {
+                Text(tr("取消", "Cancel"))
+            }
+            Button(
+                onClick = {
+                    showResetDefaultDialog = false
+                    scope.launch { controller.resetBackground(activeKind) }
+                },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColorsPrimary()
+            ) {
+                Text(tr("恢复默认", "Reset"))
+            }
+        }
+    }
+
+    WindowDialog(
+        show = showClearImagesDialog,
+        title = tr("清空已上传的图片？", "Clear uploaded images?"),
+        summary = tr(
+            "将永久删除${activeKind.label(false)}方向已上传的全部 ${activeGallery.size} 张图片，此操作不可撤销。",
+            "Permanently delete all ${activeGallery.size} uploaded ${activeKind.label(true).lowercase()} images? This cannot be undone."
+        ),
+        onDismissRequest = { showClearImagesDialog = false }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = { showClearImagesDialog = false },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors()
+            ) {
+                Text(tr("取消", "Cancel"))
+            }
+            Button(
+                onClick = {
+                    showClearImagesDialog = false
+                    scope.launch { controller.clearUploadedImages(activeKind) }
+                },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(
+                    color = destructiveBg,
+                    contentColor = destructiveFg
+                )
+            ) {
+                Text(
+                    text = tr("清空", "Clear"),
+                    color = destructiveFg
+                )
+            }
+        }
+    }
+
+    WindowDialog(
+        show = showClearVideosDialog,
+        title = tr("清空已上传的视频？", "Clear uploaded videos?"),
+        summary = tr(
+            "将永久删除${activeKind.label(false)}方向已上传的全部 ${activeVideoGallery.size} 个视频，此操作不可撤销。",
+            "Permanently delete all ${activeVideoGallery.size} uploaded ${activeKind.label(true).lowercase()} videos? This cannot be undone."
+        ),
+        onDismissRequest = { showClearVideosDialog = false }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = { showClearVideosDialog = false },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors()
+            ) {
+                Text(tr("取消", "Cancel"))
+            }
+            Button(
+                onClick = {
+                    showClearVideosDialog = false
+                    scope.launch { controller.clearUploadedVideos(activeKind) }
+                },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(
+                    color = destructiveBg,
+                    contentColor = destructiveFg
+                )
+            ) {
+                Text(
+                    text = tr("清空", "Clear"),
+                    color = destructiveFg
+                )
+            }
+        }
+    }
+
+    WindowDialog(
+        show = showDeleteSelectedImagesDialog,
+        title = tr("删除已选中的内容？", "Delete selected items?"),
+        summary = tr(
+            "确定删除已选中的 ${selectedImageIds.size} 张图片吗？此操作不可撤销。",
+            "Delete the ${selectedImageIds.size} selected images? This cannot be undone."
+        ),
+        onDismissRequest = { showDeleteSelectedImagesDialog = false }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = { showDeleteSelectedImagesDialog = false },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors()
+            ) {
+                Text(tr("取消", "Cancel"))
+            }
+            Button(
+                onClick = {
+                    val toDelete = selectedImageIds
+                    showDeleteSelectedImagesDialog = false
+                    imageSelectMode = false
+                    selectedImageIds = emptySet()
+                    if (toDelete.isNotEmpty()) {
+                        scope.launch { controller.deleteGalleryImages(activeKind, toDelete) }
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(
+                    color = destructiveBg,
+                    contentColor = destructiveFg
+                )
+            ) {
+                Text(
+                    text = tr("删除", "Delete"),
+                    color = destructiveFg
+                )
+            }
+        }
+    }
+
+    WindowDialog(
+        show = showDeleteSelectedVideosDialog,
+        title = tr("删除已选中的内容？", "Delete selected items?"),
+        summary = tr(
+            "确定删除已选中的 ${selectedVideoIds.size} 个视频吗？此操作不可撤销。",
+            "Delete the ${selectedVideoIds.size} selected videos? This cannot be undone."
+        ),
+        onDismissRequest = { showDeleteSelectedVideosDialog = false }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = { showDeleteSelectedVideosDialog = false },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors()
+            ) {
+                Text(tr("取消", "Cancel"))
+            }
+            Button(
+                onClick = {
+                    val toDelete = selectedVideoIds
+                    showDeleteSelectedVideosDialog = false
+                    videoSelectMode = false
+                    selectedVideoIds = emptySet()
+                    if (toDelete.isNotEmpty()) {
+                        scope.launch { controller.deleteVideoGalleryItems(activeKind, toDelete) }
+                    }
+                },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(
+                    color = destructiveBg,
+                    contentColor = destructiveFg
+                )
+            ) {
+                Text(
+                    text = tr("删除", "Delete"),
+                    color = destructiveFg
+                )
+            }
+        }
+    }
+
+    val otherSidebarName = if (target == SidebarTarget.GAME) {
+        tr("视频侧边栏", "Video Sidebar")
+    } else {
+        tr("游戏侧边栏", "Game Sidebar")
+    }
+    val selfSidebarName = if (target == SidebarTarget.GAME) {
+        tr("游戏侧边栏", "Game Sidebar")
+    } else {
+        tr("视频侧边栏", "Video Sidebar")
+    }
+    val otherWasSyncing = controller.isSyncedToOther(target.other())
+    WindowDialog(
+        show = showSyncConfirmDialog,
+        title = if (pendingSyncEnable) {
+            if (target == SidebarTarget.GAME) {
+                tr("同步视频侧边栏设置", "Sync Video Sidebar settings")
+            } else {
+                tr("同步游戏侧边栏设置", "Sync Game Sidebar settings")
+            }
+        } else {
+            tr("关闭同步设置", "Disable sync settings")
+        },
+        summary = if (pendingSyncEnable) {
+            if (otherWasSyncing) {
+                tr(
+                    "开启后将自动关闭另一侧的同步开关，并改为同步${otherSidebarName}的背景设置。确定开启吗？",
+                    "This will disable sync on the other sidebar and use $otherSidebarName settings instead. Continue?"
+                )
+            } else {
+                tr(
+                    "开启后将使用${otherSidebarName}的背景设置，效果预览底图也会同步切换。确定开启吗？",
+                    "Use $otherSidebarName background settings and preview backdrop. Continue?"
+                )
+            }
+        } else {
+            tr(
+                "关闭后将恢复${selfSidebarName}的独立自定义背景设置。确定关闭吗？",
+                "Restore independent custom background settings for $selfSidebarName. Continue?"
+            )
+        },
+        onDismissRequest = { showSyncConfirmDialog = false }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = { showSyncConfirmDialog = false },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors()
+            ) {
+                Text(tr("取消", "Cancel"))
+            }
+            Button(
+                onClick = {
+                    val enable = pendingSyncEnable
+                    showSyncConfirmDialog = false
+                    controller.setSyncToOther(target, enable)
+                },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColorsPrimary()
+            ) {
+                Text(
+                    if (pendingSyncEnable) tr("确定开启", "Enable") else tr("确定关闭", "Disable")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DestructiveClearCard(
+    cardColors: top.yukonga.miuix.kmp.basic.CardColors,
+    title: String,
+    summary: String,
+    enabled: Boolean,
+    darkUi: Boolean,
+    onClick: () -> Unit
+) {
+    val activeRed = if (darkUi) Color(0xFFFF5C5C) else Color(0xFFD93025)
+    val contentColor = if (enabled) activeRed else MiuixTheme.colorScheme.disabledOnSecondaryVariant
+    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = enabled, onClick = onClick)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = MiuixIcons.Delete,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(22.dp)
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = contentColor
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = summary,
+                    fontSize = 13.sp,
+                    color = if (enabled) {
+                        activeRed.copy(alpha = 0.72f)
+                    } else {
+                        MiuixTheme.colorScheme.disabledOnSecondaryVariant
+                    }
+                )
+            }
+        }
+    }
+}
+
+private fun computePreviewFrameSize(
+    controller: AppController,
+    target: SidebarTarget,
+    landscape: Boolean
+): Pair<Dp, Dp> {
+    val uiKind = BackgroundKind.of(target, landscape)
+    val bgKind = controller.effectiveBackgroundKind(uiKind)
+    val useDefault = controller.useDefaultFor(bgKind)
+    val videoFile = controller.videoFileFor(bgKind)
+    val isVideo = !useDefault &&
+        controller.videoEnabledFor(bgKind) &&
+        controller.hasVideoFor(bgKind) &&
+        videoFile != null &&
+        videoFile.isFile
+    val hasCustomImage = !useDefault &&
+        !isVideo &&
+        controller.galleryFor(bgKind).isNotEmpty() &&
+        controller.activeGalleryItemFor(bgKind)?.preview != null
+    val hasAnyCustom = isVideo || hasCustomImage
+    val cap = controller.capturedFor(uiKind)
+    val captured = cap.captured
+    val defaultCaptured = cap.defaultCaptured
+    val actualWidth = cap.widthDp
+    val actualHeight = cap.heightDp
+    val visualCapture = (if (hasAnyCustom) null else defaultCaptured) ?: captured
+    val frameAspect = visualCapture?.let {
+        it.width.toFloat() / it.height
+    } ?: if (actualWidth != null && actualHeight != null && actualHeight > 0f) {
+        actualWidth / actualHeight
+    } else {
+        uiKind.fallbackAspectRatio
+    }
+    val frameWidth = if (actualWidth != null) minOf(actualWidth, 300f).dp else 300.dp
+    val frameHeight = frameWidth / frameAspect
+    return frameWidth to frameHeight
 }
 
 @Composable
 private fun BackgroundPreviewCard(
+    target: SidebarTarget,
     controller: AppController,
     cardColors: top.yukonga.miuix.kmp.basic.CardColors,
     landscape: Boolean,
     onLandscapeChange: (Boolean) -> Unit
 ) {
+    val scope = rememberCoroutineScope()
+    val previewPagerState = rememberPagerState(
+        initialPage = if (landscape) 1 else 0,
+        pageCount = { 2 }
+    )
+    LaunchedEffect(previewPagerState.targetPage) {
+        val pageLandscape = previewPagerState.targetPage == 1
+        if (pageLandscape != landscape) {
+            onLandscapeChange(pageLandscape)
+        }
+    }
+    LaunchedEffect(landscape) {
+        val targetPage = if (landscape) 1 else 0
+        if (previewPagerState.targetPage != targetPage && !previewPagerState.isScrollInProgress) {
+            previewPagerState.animateScrollToPage(targetPage)
+        }
+    }
+
+    val (portraitFrameWidth, portraitFrameHeight) = computePreviewFrameSize(controller, target, landscape = false)
+    val (landscapeFrameWidth, landscapeFrameHeight) = computePreviewFrameSize(controller, target, landscape = true)
+    val captionReserveHeight = 26.dp
+    val pageProgress = (previewPagerState.currentPage + previewPagerState.currentPageOffsetFraction)
+        .coerceIn(0f, 1f)
+    val animatedPagerHeight = androidx.compose.ui.unit.lerp(
+        portraitFrameHeight + captionReserveHeight,
+        landscapeFrameHeight + captionReserveHeight,
+        pageProgress
+    )
+    val isSynced = controller.isSyncedToOther(target)
+
     Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
         Column(
             modifier = Modifier
@@ -2233,8 +4668,10 @@ private fun BackgroundPreviewCard(
                     tr("竖屏背景", "Portrait background"),
                     tr("横屏背景", "Landscape background")
                 ),
-                selectedTabIndex = if (landscape) 1 else 0,
-                onTabSelected = { onLandscapeChange(it == 1) },
+                selectedTabIndex = previewPagerState.targetPage,
+                onTabSelected = { index ->
+                    scope.launch { previewPagerState.animateScrollToPage(index) }
+                },
                 colors = TabRowDefaults.tabRowColors(
                     backgroundColor = Color(0xFF2C2C2F),
                     contentColor = Color(0xFFBFBFC6),
@@ -2243,96 +4680,42 @@ private fun BackgroundPreviewCard(
                 )
             )
             Spacer(Modifier.height(8.dp))
-            AnimatedContent(
-                targetState = landscape,
-                transitionSpec = {
-                    (
-                        fadeIn(animationSpec = tween(180)) +
-                            slideInHorizontally(
-                                animationSpec = tween(240),
-                                initialOffsetX = { it / 10 }
-                            )
-                        ).togetherWith(
-                        fadeOut(animationSpec = tween(140)) +
-                            slideOutHorizontally(
-                                animationSpec = tween(200),
-                                targetOffsetX = { -it / 10 }
-                            )
-                    )
-                },
-                label = "backgroundPreviewOrientation"
-            ) { targetLandscape ->
-                val preview = if (targetLandscape) {
-                    controller.landscapePreview
-                } else {
-                    controller.portraitPreview
-                }
-                val hasImage = if (targetLandscape) {
-                    controller.hasLandscape
-                } else {
-                    controller.hasPortrait
-                }
-                val mediaType = if (targetLandscape) {
-                    controller.landscapeMediaType
-                } else {
-                    controller.portraitMediaType
-                }
-                val videoFile = if (targetLandscape) {
-                    controller.landscapeVideoFile
-                } else {
-                    controller.portraitVideoFile
-                }
-                val videoCrop = if (targetLandscape) {
-                    controller.landscapeVideoCrop
-                } else {
-                    controller.portraitVideoCrop
-                }
-                val isVideo = hasImage &&
-                    mediaType == BackgroundMediaType.VIDEO &&
+            HorizontalPager(
+                state = previewPagerState,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(animatedPagerHeight),
+                verticalAlignment = Alignment.Top
+            ) { page ->
+                val targetLandscape = page == 1
+                val uiKind = BackgroundKind.of(target, targetLandscape)
+                val bgKind = controller.effectiveBackgroundKind(uiKind)
+                val useDefault = controller.useDefaultFor(bgKind)
+                val targetOpacity = controller.opacityFor(bgKind)
+                val targetGallery = controller.galleryFor(bgKind)
+                val activeGalleryItem = controller.activeGalleryItemFor(bgKind)
+                val targetSlideshowEnabled = controller.slideshowEnabledFor(bgKind)
+                val targetSlideshowOrder = controller.slideshowOrderFor(bgKind)
+                val videoFile = controller.videoFileFor(bgKind)
+                val videoPoster = controller.videoPosterFor(bgKind)
+                val videoCrop = controller.videoCropFor(bgKind)
+                val isVideo = !useDefault &&
+                    controller.videoEnabledFor(bgKind) &&
+                    controller.hasVideoFor(bgKind) &&
                     videoFile != null &&
                     videoFile.isFile
-                val captured = if (targetLandscape) {
-                    controller.capturedLandscape
-                } else {
-                    controller.capturedPortrait
-                }
-                val defaultCaptured = if (targetLandscape) {
-                    controller.defaultLandscape
-                } else {
-                    controller.defaultPortrait
-                }
-                val actualWidth = if (targetLandscape) {
-                    controller.capturedLandscapeWidthDp
-                } else {
-                    controller.capturedPortraitWidthDp
-                }
-                val actualHeight = if (targetLandscape) {
-                    controller.capturedLandscapeHeightDp
-                } else {
-                    controller.capturedPortraitHeightDp
-                }
-                val fallbackAspect = if (targetLandscape) {
-                    BackgroundKind.LANDSCAPE.fallbackAspectRatio
-                } else {
-                    BackgroundKind.PORTRAIT.fallbackAspectRatio
-                }
-                val fullDefault = if (hasImage) null else defaultCaptured
+                val activeImagePreview = activeGalleryItem?.preview
+                val hasCustomImage = !useDefault && !isVideo && targetGallery.isNotEmpty() && activeImagePreview != null
+                val hasAnyCustom = isVideo || hasCustomImage
+                val cap = controller.capturedFor(uiKind)
+                val captured = cap.captured
+                val defaultCaptured = cap.defaultCaptured
+                val actualWidth = cap.widthDp
+                val actualHeight = cap.heightDp
+                val fullDefault = if (hasAnyCustom) null else defaultCaptured
                 val visualCapture = fullDefault ?: captured
-                val frameAspect = visualCapture?.let {
-                    it.width.toFloat() / it.height
-                } ?: if (
-                    actualWidth != null && actualHeight != null && actualHeight > 0f
-                ) {
-                    actualWidth / actualHeight
-                } else {
-                    fallbackAspect
-                }
-                val frameWidth = if (actualWidth != null) {
-                    minOf(actualWidth, 300f).dp
-                } else {
-                    300.dp
-                }
-                val frameHeight = frameWidth / frameAspect
+                val frameWidth = if (targetLandscape) landscapeFrameWidth else portraitFrameWidth
+                val frameHeight = if (targetLandscape) landscapeFrameHeight else portraitFrameHeight
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally
@@ -2348,22 +4731,22 @@ private fun BackgroundPreviewCard(
                                 )
                             )
                     ) {
-                        if (isVideo) {
+                        if (isVideo && videoFile != null) {
                             LoopingVideoPreview(
-                                videoFile = videoFile!!,
-                                poster = preview,
-                                opacity = controller.backgroundOpacity,
+                                videoFile = videoFile,
+                                poster = videoPoster,
+                                opacity = targetOpacity,
                                 cropRect = videoCrop,
                                 revision = controller.backgroundRevision,
                                 modifier = Modifier.fillMaxSize()
                             )
-                        } else if (hasImage && preview != null) {
+                        } else if (hasCustomImage) {
                             Image(
-                                bitmap = preview.asImageBitmap(),
+                                bitmap = activeImagePreview.asImageBitmap(),
                                 contentDescription = tr("自定义背景效果预览", "Custom background preview"),
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .alpha(controller.backgroundOpacity),
+                                    .alpha(targetOpacity),
                                 contentScale = ContentScale.Crop
                             )
                         }
@@ -2383,10 +4766,12 @@ private fun BackgroundPreviewCard(
                             )
                         }
                         if (visualCapture == null) {
+                            val boxNameZh = if (target == SidebarTarget.VIDEO) "视频工具箱" else "游戏工具箱"
+                            val boxNameEn = if (target == SidebarTarget.VIDEO) "Video Toolbox" else "Game Toolbox"
                             Text(
                                 text = tr(
-                                    "尚未抓取真实界面\n打开一次游戏工具箱后自动生成",
-                                    "No real UI captured yet\nIt will be generated after opening the Game Toolbox once"
+                                    "尚未抓取真实界面\n打开一次${boxNameZh}后自动生成",
+                                    "No real UI captured yet\nIt will be generated after opening the $boxNameEn once"
                                 ),
                                 fontSize = 11.sp,
                                 lineHeight = 16.sp,
@@ -2414,20 +4799,45 @@ private fun BackgroundPreviewCard(
                                 ?: "No portrait real UI captured yet"
                         )
                     }
+                    val syncTag = if (isSynced) {
+                        if (target == SidebarTarget.GAME) {
+                            tr("同步视频侧边栏 · ", "Synced from Video · ")
+                        } else {
+                            tr("同步游戏侧边栏 · ", "Synced from Game · ")
+                        }
+                    } else {
+                        ""
+                    }
                     val backgroundText = when {
                         isVideo -> tr("自定义视频背景", "Custom video background")
-                        hasImage -> tr("自定义图片背景", "Custom image background")
+                        hasCustomImage && targetSlideshowEnabled -> {
+                            val orderShort = if (targetSlideshowOrder == SlideshowOrder.RANDOM) {
+                                tr("随机", "Random")
+                            } else {
+                                tr("顺序", "Sequential")
+                            }
+                            tr(
+                                "相册轮播（${targetGallery.size}张·$orderShort）",
+                                "Slideshow (${targetGallery.size} · $orderShort)"
+                            )
+                        }
+                        hasCustomImage -> tr(
+                            "自定义图片（${targetGallery.size}张）",
+                            "Custom image (${targetGallery.size})"
+                        )
                         defaultCaptured != null -> tr("真实默认背景", "Real default background")
                         else -> tr("默认背景", "Default background")
                     }
                     Text(
-                        text = "$sizeText · " +
+                        text = "$syncTag$sizeText · " +
                             "$backgroundText · " +
                             tr(
-                                "不透明度 ${(controller.backgroundOpacity * 100).roundToInt()}%",
-                                "Opacity ${(controller.backgroundOpacity * 100).roundToInt()}%"
+                                "不透明度 ${(targetOpacity * 100).roundToInt()}%",
+                                "Opacity ${(targetOpacity * 100).roundToInt()}%"
                             ),
                         fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary
                     )
                 }

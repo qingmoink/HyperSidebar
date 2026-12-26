@@ -20,7 +20,8 @@ internal object ChartRecorder {
     private const val TAG = "HGT-PerfTheme"
     private const val PREFS_NAME = "hgt_perftheme_history"
     private const val WINDOW_MS = 60_000L
-    private const val MAX_POINTS = 60
+    private const val ANCHOR_GRACE_MS = 5_000L
+    private const val MAX_POINTS = 120
 
     private data class Point(val value: Float, val at: Long)
 
@@ -118,7 +119,7 @@ internal object ChartRecorder {
                     val shifted = ArrayDeque<Point>(deque.size)
                     for (pt in deque) {
                         val newAt = pt.at + deltaMs
-                        if (now - newAt in 0..WINDOW_MS) {
+                        if (now - newAt in 0..(WINDOW_MS + ANCHOR_GRACE_MS)) {
                             shifted.addLast(Point(pt.value, newAt))
                         }
                     }
@@ -138,7 +139,7 @@ internal object ChartRecorder {
                         val value = part.substring(sep + 1).toFloatOrNull() ?: continue
                         if (!value.isFinite()) continue
                         val newAt = at + deltaMs
-                        if (now - newAt in 0..WINDOW_MS) {
+                        if (now - newAt in 0..(WINDOW_MS + ANCHOR_GRACE_MS)) {
                             shifted.addLast(Point(value, newAt))
                         }
                     }
@@ -170,7 +171,7 @@ internal object ChartRecorder {
         }
     }
 
-    fun appendSample(context: Context, mode: ChartMetric, value: Float): List<Float> {
+    fun appendSample(context: Context, mode: ChartMetric, value: Float): List<ChartSample> {
         if (mode == ChartMetric.FPS || !value.isFinite()) return emptyList()
         synchronized(lock) {
             appContext = context.applicationContext ?: context
@@ -189,11 +190,11 @@ internal object ChartRecorder {
             if (store != null) {
                 persistLocked(store, mode, deque)
             }
-            return deque.map { it.value }
+            return deque.map { ChartSample(it.value, it.at) }
         }
     }
 
-    fun getSamples(context: Context, mode: ChartMetric): List<Float> {
+    fun getSamples(context: Context, mode: ChartMetric): List<ChartSample> {
         if (mode == ChartMetric.FPS) return emptyList()
         synchronized(lock) {
             appContext = context.applicationContext ?: context
@@ -202,7 +203,7 @@ internal object ChartRecorder {
             val now = System.currentTimeMillis()
             val deque = ensureLoadedLocked(mode, store, now)
             trimLocked(deque, now)
-            return deque.map { it.value }
+            return deque.map { ChartSample(it.value, it.at) }
         }
     }
 
@@ -225,7 +226,7 @@ internal object ChartRecorder {
         if (shouldRun) {
             if (bgTask == null) {
                 bgTaskMode = activeMode
-                bgTask = executor.scheduleWithFixedDelay(
+                bgTask = executor.scheduleAtFixedRate(
                     { sampleOnceInBackground() },
                     0L,
                     1000L,
@@ -301,7 +302,7 @@ internal object ChartRecorder {
             val at = part.substring(0, sep).toLongOrNull() ?: continue
             val value = part.substring(sep + 1).toFloatOrNull() ?: continue
             if (!value.isFinite()) continue
-            if (now - at in 0..WINDOW_MS) {
+            if (now - at in 0..(WINDOW_MS + ANCHOR_GRACE_MS)) {
                 deque.addLast(Point(value, at))
             }
         }
@@ -311,7 +312,12 @@ internal object ChartRecorder {
 
     private fun trimLocked(deque: ArrayDeque<Point>, now: Long) {
         while (deque.size > MAX_POINTS) deque.removeFirst()
-        while (deque.isNotEmpty() && now - deque.first().at > WINDOW_MS) {
+        // Keep one anchor point just outside the 60s left edge so the curve
+        // crosses the left axis cleanly without leaving an empty margin.
+        while (deque.size >= 2 && now - deque[1].at > WINDOW_MS) {
+            deque.removeFirst()
+        }
+        while (deque.isNotEmpty() && now - deque.first().at > WINDOW_MS + ANCHOR_GRACE_MS) {
             deque.removeFirst()
         }
     }

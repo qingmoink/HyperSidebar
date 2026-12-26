@@ -121,6 +121,8 @@ internal class PanelTheme(
     private var modeIsPerformance = true
     private var bypassCard: BypassPowerCardView? = null
     private val origSmallItemTopMargins = WeakHashMap<View, Int>()
+    private var externalPalette: SidebarPalette? = null
+    private var externalTypeface: android.graphics.Typeface? = null
 
     private val retry = Runnable { tryInstall() }
     private val modePoll = object : Runnable {
@@ -159,6 +161,7 @@ internal class PanelTheme(
     override fun onViewDetachedFromWindow(v: View) {
         persistFpsHistory()
         SidebarBackground.releaseVideo(root)
+        SidebarAppearance.onDetached(root)
         FpsRecorder.setPanelVisible(root.context, false)
         ChartRecorder.setPanelVisible(root.context, false)
         alive = false
@@ -197,8 +200,53 @@ internal class PanelTheme(
             return
         }
         installed = true
+        SidebarAppearance.registerPanelTheme(root, this)
         startModePolling()
         startPolling()
+    }
+
+    fun applyExternalAppearance(palette: SidebarPalette?, typeface: android.graphics.Typeface?) {
+        externalPalette = palette
+        externalTypeface = typeface
+        fpsCard?.applyAppearance(palette, typeface)
+        bypassCard?.applyAppearance(palette, typeface)
+        val allMetrics = ArrayList<MetricViews>().apply {
+            gpuMetric?.let { add(it) }
+            fanMetric?.let { add(it) }
+            socTempMetric?.let { add(it) }
+            batteryTempMetric?.let { add(it) }
+            chargePowerMetric?.let { add(it) }
+            addAll(coreMetrics)
+        }
+        val orig = savedMetricTypography
+        for (m in allMetrics) {
+            val labelTf = typeface?.let {
+                android.graphics.Typeface.create(it, orig?.labelTypeface?.style ?: android.graphics.Typeface.NORMAL)
+            } ?: orig?.labelTypeface
+            val valueTf = typeface?.let {
+                android.graphics.Typeface.create(it, orig?.valueTypeface?.style ?: android.graphics.Typeface.BOLD)
+            } ?: orig?.valueTypeface
+            m.label.typeface = labelTf
+            m.value.typeface = valueTf
+            m.unit.typeface = labelTf
+            if (palette != null) {
+                m.label.setTextColor(palette.secondaryText)
+                m.value.setTextColor(palette.primaryText)
+                m.unit.setTextColor(palette.secondaryText)
+                val r = if (palette.needsContrastShadow) 3.5f else 0f
+                val sc = if (palette.needsContrastShadow) palette.shadowColor else Color.TRANSPARENT
+                m.label.setShadowLayer(r, 0f, 1f, sc)
+                m.value.setShadowLayer(r, 0f, 1f, sc)
+                m.unit.setShadowLayer(r, 0f, 1f, sc)
+            } else if (orig != null) {
+                m.label.setTextColor(orig.labelColor)
+                m.value.setTextColor(orig.valueColor)
+                m.unit.setTextColor(orig.valueColor)
+                m.label.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+                m.value.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+                m.unit.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+            }
+        }
     }
 
     private fun install(
@@ -521,7 +569,7 @@ internal class PanelTheme(
             ChartRecorder.setActiveMode(context, chart)
             fpsCard?.setMode(chart)
             if (chart == ChartMetric.FPS) {
-                fpsCard?.chart?.setSamples(fpsHistory.map { it.fps })
+                fpsCard?.chart?.setSamples(fpsHistory.map { ChartSample(it.fps, it.at) })
             } else {
                 restoreCustomChartHistory(chart)
             }
@@ -1171,15 +1219,34 @@ internal class PanelTheme(
         }
         val fps = currentFps ?: return
         val now = System.currentTimeMillis()
-        fpsHistory.addLast(FpsPoint(fps, now))
-        while (fpsHistory.size > 60) fpsHistory.removeFirst()
-        while (fpsHistory.isNotEmpty() && now - fpsHistory.first().at > FPS_WINDOW_MS) {
-            fpsHistory.removeFirst()
+        if (fpsHistory.isEmpty() || now - fpsHistory.last().at >= 450L) {
+            fpsHistory.addLast(FpsPoint(fps, now))
+        } else {
+            fpsHistory.removeLast()
+            fpsHistory.addLast(FpsPoint(fps, now))
         }
+        trimFpsHistory(now)
         if (chartMetric == ChartMetric.FPS) {
-            fpsCard?.chart?.setSamples(fpsHistory.map { it.fps })
+            fpsCard?.chart?.setSamples(fpsHistory.map { ChartSample(it.fps, it.at) })
         }
         persistFpsHistory()
+    }
+
+    private fun trimFpsHistory(now: Long) {
+        while (fpsHistory.size > FPS_MAX_POINTS) fpsHistory.removeFirst()
+        while (fpsHistory.size >= 2) {
+            val iter = fpsHistory.iterator()
+            iter.next()
+            val second = iter.next()
+            if (now - second.at > FPS_WINDOW_MS) {
+                fpsHistory.removeFirst()
+            } else {
+                break
+            }
+        }
+        while (fpsHistory.isNotEmpty() && now - fpsHistory.first().at > FPS_WINDOW_MS + FPS_ANCHOR_GRACE_MS) {
+            fpsHistory.removeFirst()
+        }
     }
 
     /**
@@ -1201,18 +1268,18 @@ internal class PanelTheme(
             val fps = part.substring(sep + 1).toFloatOrNull() ?: continue
             if (fps !in 0f..240f) continue
             val age = now - at
-            if (age in 0..FPS_WINDOW_MS) restored.add(FpsPoint(fps, at))
+            if (age in 0..(FPS_WINDOW_MS + FPS_ANCHOR_GRACE_MS)) restored.add(FpsPoint(fps, at))
         }
         if (restored.isEmpty()) return
-        val points = restored.takeLast(60)
         fpsHistory.clear()
-        fpsHistory.addAll(points)
+        fpsHistory.addAll(restored)
+        trimFpsHistory(now)
         if (chartMetric == ChartMetric.FPS) {
-            fpsCard?.chart?.setSamples(points.map { it.fps })
+            fpsCard?.chart?.setSamples(fpsHistory.map { ChartSample(it.fps, it.at) })
         }
         Log.i(
             ThemeEntry.TAG,
-            "restored FPS history: points=${points.size} ageMs=${now - points.last().at}"
+            "restored FPS history: points=${fpsHistory.size} ageMs=${fpsHistory.lastOrNull()?.let { now - it.at } ?: -1}"
         )
     }
 
@@ -1793,6 +1860,8 @@ internal class PanelTheme(
         private const val BATTERY_TEMP_MAX_C = 55.0
         private const val CHARGE_POWER_FULL_SCALE_W = 100.0
         private const val FPS_WINDOW_MS = 60_000L
+        private const val FPS_ANCHOR_GRACE_MS = 5_000L
+        private const val FPS_MAX_POINTS = 120
         private const val PREFS_NAME = "hgt_perftheme_history"
         private const val FPS_HISTORY_KEY = "fps_1min"
 

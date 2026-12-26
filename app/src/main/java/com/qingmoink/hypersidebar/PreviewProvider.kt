@@ -51,6 +51,20 @@ class PreviewProvider : ContentProvider() {
             }
             return Bundle.EMPTY
         }
+        if (method == METHOD_REPORT_NATIVE_FEATURES) {
+            if (extras != null) {
+                val editor = ctx.getSharedPreferences(NATIVE_FEATURES_PREFS, Context.MODE_PRIVATE).edit()
+                editor.putString(KEY_NATIVE_FINGERPRINT, android.os.Build.FINGERPRINT)
+                for (feature in ExclusiveFeature.entries) {
+                    val stateKey = stateKey(feature)
+                    if (extras.containsKey(stateKey)) {
+                        editor.putInt(stateKey, extras.getInt(stateKey, FeatureSupportState.UNLOCKABLE.code))
+                    }
+                }
+                editor.apply()
+            }
+            return Bundle.EMPTY
+        }
         if (method != METHOD_GET_CONFIG) return null
         val prefs = ctx.getSharedPreferences(CONFIG_PREFS, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_SYNCED, false)) return null
@@ -75,16 +89,28 @@ class PreviewProvider : ContentProvider() {
                 ThemePrefs.KEY_LOG_LEVEL,
                 prefs.getString(ThemePrefs.KEY_LOG_LEVEL, LogOutputLevel.DEFAULT.key)
             )
+            for (feature in ExclusiveFeature.entries) {
+                putBoolean(
+                    feature.prefKey,
+                    prefs.getBoolean(feature.prefKey, false)
+                )
+            }
             putBoolean(
                 ThemePrefs.KEY_BACKGROUND_ENABLED,
                 prefs.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false)
             )
-            putFloat(
+            val fallbackOpacity = prefs.getFloat(
                 ThemePrefs.KEY_BACKGROUND_OPACITY,
-                prefs.getFloat(
-                    ThemePrefs.KEY_BACKGROUND_OPACITY,
-                    ThemePrefs.DEFAULT_BACKGROUND_OPACITY
-                )
+                ThemePrefs.DEFAULT_BACKGROUND_OPACITY
+            )
+            putFloat(ThemePrefs.KEY_BACKGROUND_OPACITY, fallbackOpacity)
+            putFloat(
+                ThemePrefs.KEY_PORTRAIT_OPACITY,
+                prefs.getFloat(ThemePrefs.KEY_PORTRAIT_OPACITY, fallbackOpacity)
+            )
+            putFloat(
+                ThemePrefs.KEY_LANDSCAPE_OPACITY,
+                prefs.getFloat(ThemePrefs.KEY_LANDSCAPE_OPACITY, fallbackOpacity)
             )
             putInt(
                 ThemePrefs.KEY_BACKGROUND_REVISION,
@@ -118,6 +144,198 @@ class PreviewProvider : ContentProvider() {
                 ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP,
                 prefs.getString(ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP, VideoCropRect.DEFAULT.encode())
             )
+            putString(
+                ThemePrefs.KEY_PORTRAIT_GALLERY,
+                prefs.getString(ThemePrefs.KEY_PORTRAIT_GALLERY, "")
+            )
+            putString(
+                ThemePrefs.KEY_LANDSCAPE_GALLERY,
+                prefs.getString(ThemePrefs.KEY_LANDSCAPE_GALLERY, "")
+            )
+            putString(
+                ThemePrefs.KEY_PORTRAIT_ACTIVE_IMAGE,
+                prefs.getString(ThemePrefs.KEY_PORTRAIT_ACTIVE_IMAGE, "")
+            )
+            putString(
+                ThemePrefs.KEY_LANDSCAPE_ACTIVE_IMAGE,
+                prefs.getString(ThemePrefs.KEY_LANDSCAPE_ACTIVE_IMAGE, "")
+            )
+            putBoolean(
+                ThemePrefs.KEY_PORTRAIT_SLIDESHOW_ENABLED,
+                prefs.getBoolean(ThemePrefs.KEY_PORTRAIT_SLIDESHOW_ENABLED, false)
+            )
+            putBoolean(
+                ThemePrefs.KEY_LANDSCAPE_SLIDESHOW_ENABLED,
+                prefs.getBoolean(ThemePrefs.KEY_LANDSCAPE_SLIDESHOW_ENABLED, false)
+            )
+            putString(
+                ThemePrefs.KEY_PORTRAIT_SLIDESHOW_ORDER,
+                prefs.getString(ThemePrefs.KEY_PORTRAIT_SLIDESHOW_ORDER, SlideshowOrder.DEFAULT.key)
+            )
+            putString(
+                ThemePrefs.KEY_LANDSCAPE_SLIDESHOW_ORDER,
+                prefs.getString(ThemePrefs.KEY_LANDSCAPE_SLIDESHOW_ORDER, SlideshowOrder.DEFAULT.key)
+            )
+            putBoolean(
+                ThemePrefs.KEY_PORTRAIT_VIDEO_ENABLED,
+                prefs.getBoolean(ThemePrefs.KEY_PORTRAIT_VIDEO_ENABLED, false)
+            )
+            putBoolean(
+                ThemePrefs.KEY_LANDSCAPE_VIDEO_ENABLED,
+                prefs.getBoolean(ThemePrefs.KEY_LANDSCAPE_VIDEO_ENABLED, false)
+            )
+            putBoolean(
+                ThemePrefs.KEY_PORTRAIT_VIDEO_SET,
+                prefs.getBoolean(ThemePrefs.KEY_PORTRAIT_VIDEO_SET, false)
+            )
+            putBoolean(
+                ThemePrefs.KEY_LANDSCAPE_VIDEO_SET,
+                prefs.getBoolean(ThemePrefs.KEY_LANDSCAPE_VIDEO_SET, false)
+            )
+            putBoolean(
+                ThemePrefs.KEY_PORTRAIT_USE_DEFAULT,
+                prefs.getBoolean(ThemePrefs.KEY_PORTRAIT_USE_DEFAULT, false)
+            )
+            putBoolean(
+                ThemePrefs.KEY_LANDSCAPE_USE_DEFAULT,
+                prefs.getBoolean(ThemePrefs.KEY_LANDSCAPE_USE_DEFAULT, false)
+            )
+            putString(
+                ThemePrefs.KEY_BACKGROUND_SYNC_MODE,
+                prefs.getString(ThemePrefs.KEY_BACKGROUND_SYNC_MODE, BackgroundSyncMode.DEFAULT.key)
+            )
+            putBoolean(
+                ThemePrefs.KEY_VIDEO_RESUME_POSITION,
+                prefs.getBoolean(ThemePrefs.KEY_VIDEO_RESUME_POSITION, false)
+            )
+            putFloat(
+                ThemePrefs.KEY_VIDEO_PORTRAIT_OPACITY,
+                prefs.getFloat(ThemePrefs.KEY_VIDEO_PORTRAIT_OPACITY, ThemePrefs.DEFAULT_BACKGROUND_OPACITY)
+            )
+            putFloat(
+                ThemePrefs.KEY_VIDEO_LANDSCAPE_OPACITY,
+                prefs.getFloat(ThemePrefs.KEY_VIDEO_LANDSCAPE_OPACITY, ThemePrefs.DEFAULT_BACKGROUND_OPACITY)
+            )
+            putBoolean(
+                ThemePrefs.KEY_VIDEO_PORTRAIT_SET,
+                prefs.getBoolean(ThemePrefs.KEY_VIDEO_PORTRAIT_SET, false)
+            )
+            putBoolean(
+                ThemePrefs.KEY_VIDEO_LANDSCAPE_SET,
+                prefs.getBoolean(ThemePrefs.KEY_VIDEO_LANDSCAPE_SET, false)
+            )
+            putString(
+                ThemePrefs.KEY_VIDEO_PORTRAIT_TYPE,
+                prefs.getString(ThemePrefs.KEY_VIDEO_PORTRAIT_TYPE, BackgroundMediaType.IMAGE.key)
+            )
+            putString(
+                ThemePrefs.KEY_VIDEO_LANDSCAPE_TYPE,
+                prefs.getString(ThemePrefs.KEY_VIDEO_LANDSCAPE_TYPE, BackgroundMediaType.IMAGE.key)
+            )
+            putString(
+                ThemePrefs.KEY_VIDEO_PORTRAIT_VIDEO_CROP,
+                prefs.getString(ThemePrefs.KEY_VIDEO_PORTRAIT_VIDEO_CROP, VideoCropRect.DEFAULT.encode())
+            )
+            putString(
+                ThemePrefs.KEY_VIDEO_LANDSCAPE_VIDEO_CROP,
+                prefs.getString(ThemePrefs.KEY_VIDEO_LANDSCAPE_VIDEO_CROP, VideoCropRect.DEFAULT.encode())
+            )
+            putString(
+                ThemePrefs.KEY_VIDEO_PORTRAIT_GALLERY,
+                prefs.getString(ThemePrefs.KEY_VIDEO_PORTRAIT_GALLERY, "")
+            )
+            putString(
+                ThemePrefs.KEY_VIDEO_LANDSCAPE_GALLERY,
+                prefs.getString(ThemePrefs.KEY_VIDEO_LANDSCAPE_GALLERY, "")
+            )
+            putString(
+                ThemePrefs.KEY_VIDEO_PORTRAIT_ACTIVE_IMAGE,
+                prefs.getString(ThemePrefs.KEY_VIDEO_PORTRAIT_ACTIVE_IMAGE, "")
+            )
+            putString(
+                ThemePrefs.KEY_VIDEO_LANDSCAPE_ACTIVE_IMAGE,
+                prefs.getString(ThemePrefs.KEY_VIDEO_LANDSCAPE_ACTIVE_IMAGE, "")
+            )
+            putBoolean(
+                ThemePrefs.KEY_VIDEO_PORTRAIT_SLIDESHOW_ENABLED,
+                prefs.getBoolean(ThemePrefs.KEY_VIDEO_PORTRAIT_SLIDESHOW_ENABLED, false)
+            )
+            putBoolean(
+                ThemePrefs.KEY_VIDEO_LANDSCAPE_SLIDESHOW_ENABLED,
+                prefs.getBoolean(ThemePrefs.KEY_VIDEO_LANDSCAPE_SLIDESHOW_ENABLED, false)
+            )
+            putString(
+                ThemePrefs.KEY_VIDEO_PORTRAIT_SLIDESHOW_ORDER,
+                prefs.getString(ThemePrefs.KEY_VIDEO_PORTRAIT_SLIDESHOW_ORDER, SlideshowOrder.DEFAULT.key)
+            )
+            putString(
+                ThemePrefs.KEY_VIDEO_LANDSCAPE_SLIDESHOW_ORDER,
+                prefs.getString(ThemePrefs.KEY_VIDEO_LANDSCAPE_SLIDESHOW_ORDER, SlideshowOrder.DEFAULT.key)
+            )
+            putBoolean(
+                ThemePrefs.KEY_VIDEO_PORTRAIT_VIDEO_ENABLED,
+                prefs.getBoolean(ThemePrefs.KEY_VIDEO_PORTRAIT_VIDEO_ENABLED, false)
+            )
+            putBoolean(
+                ThemePrefs.KEY_VIDEO_LANDSCAPE_VIDEO_ENABLED,
+                prefs.getBoolean(ThemePrefs.KEY_VIDEO_LANDSCAPE_VIDEO_ENABLED, false)
+            )
+            putBoolean(
+                ThemePrefs.KEY_VIDEO_PORTRAIT_VIDEO_SET,
+                prefs.getBoolean(ThemePrefs.KEY_VIDEO_PORTRAIT_VIDEO_SET, false)
+            )
+            putBoolean(
+                ThemePrefs.KEY_VIDEO_LANDSCAPE_VIDEO_SET,
+                prefs.getBoolean(ThemePrefs.KEY_VIDEO_LANDSCAPE_VIDEO_SET, false)
+            )
+            putBoolean(
+                ThemePrefs.KEY_VIDEO_PORTRAIT_USE_DEFAULT,
+                prefs.getBoolean(ThemePrefs.KEY_VIDEO_PORTRAIT_USE_DEFAULT, false)
+            )
+            putBoolean(
+                ThemePrefs.KEY_VIDEO_LANDSCAPE_USE_DEFAULT,
+                prefs.getBoolean(ThemePrefs.KEY_VIDEO_LANDSCAPE_USE_DEFAULT, false)
+            )
+            putString(
+                ThemePrefs.KEY_STYLE_MODE,
+                prefs.getString(ThemePrefs.KEY_STYLE_MODE, SidebarStyleMode.DEFAULT_MODE.key)
+            )
+            putBoolean(
+                ThemePrefs.KEY_STYLE_VIDEO_REALTIME,
+                prefs.getBoolean(ThemePrefs.KEY_STYLE_VIDEO_REALTIME, true)
+            )
+            putBoolean(
+                ThemePrefs.KEY_STYLE_CONTRAST_BOOST,
+                prefs.getBoolean(ThemePrefs.KEY_STYLE_CONTRAST_BOOST, true)
+            )
+            putInt(
+                ThemePrefs.KEY_STYLE_TEXT_COLOR,
+                prefs.getInt(ThemePrefs.KEY_STYLE_TEXT_COLOR, ThemePrefs.DEFAULT_STYLE_TEXT_COLOR)
+            )
+            putInt(
+                ThemePrefs.KEY_STYLE_SUBTEXT_COLOR,
+                prefs.getInt(ThemePrefs.KEY_STYLE_SUBTEXT_COLOR, ThemePrefs.DEFAULT_STYLE_SUBTEXT_COLOR)
+            )
+            putInt(
+                ThemePrefs.KEY_STYLE_ICON_COLOR,
+                prefs.getInt(ThemePrefs.KEY_STYLE_ICON_COLOR, ThemePrefs.DEFAULT_STYLE_ICON_COLOR)
+            )
+            putInt(
+                ThemePrefs.KEY_STYLE_ACCENT_COLOR,
+                prefs.getInt(ThemePrefs.KEY_STYLE_ACCENT_COLOR, ThemePrefs.DEFAULT_STYLE_ACCENT_COLOR)
+            )
+            putBoolean(
+                ThemePrefs.KEY_CUSTOM_FONT_ENABLED,
+                prefs.getBoolean(ThemePrefs.KEY_CUSTOM_FONT_ENABLED, false)
+            )
+            putString(
+                ThemePrefs.KEY_CUSTOM_FONT_NAME,
+                prefs.getString(ThemePrefs.KEY_CUSTOM_FONT_NAME, "")
+            )
+            putInt(
+                ThemePrefs.KEY_STYLE_REVISION,
+                prefs.getInt(ThemePrefs.KEY_STYLE_REVISION, 0)
+            )
         }
     }
 
@@ -127,7 +345,7 @@ class PreviewProvider : ContentProvider() {
         }
         val rawKind = uri.lastPathSegment ?: throw FileNotFoundException("missing preview kind")
         val kind = rawKind.removeSuffix("_default")
-        if (kind != "portrait" && kind != "landscape") {
+        if (kind !in setOf("portrait", "landscape", "video_portrait", "video_landscape")) {
             throw FileNotFoundException("unsupported sidebar preview")
         }
         val ctx = context ?: throw FileNotFoundException("no context")
@@ -167,8 +385,11 @@ class PreviewProvider : ContentProvider() {
         const val AUTHORITY = "com.qingmoink.hypersidebar.previews"
         const val PREFS = "captured_sidebar_meta"
         const val CONFIG_PREFS = "live_module_config"
+        const val NATIVE_FEATURES_PREFS = "host_native_features"
+        const val KEY_NATIVE_FINGERPRINT = "_fingerprint"
         const val METHOD_GET_CONFIG = "get_config"
         const val METHOD_APPEND_XPOSED_LOGS = "append_xposed_logs"
+        const val METHOD_REPORT_NATIVE_FEATURES = "report_native_features"
         const val EXTRA_LOG_LINES = "log_lines"
         const val KEY_SYNCED = "_synced"
         const val CAPTURE_DIR = "captured"
@@ -176,5 +397,24 @@ class PreviewProvider : ContentProvider() {
 
         fun previewFile(context: Context, kind: String): File =
             File(File(context.filesDir, CAPTURE_DIR), "sidebar_$kind.png")
+
+        internal fun stateKey(feature: ExclusiveFeature): String = "state_${feature.prefKey}"
+
+        internal fun readHostFeatureStates(context: Context): Map<ExclusiveFeature, FeatureSupportState>? {
+            val prefs = context.getSharedPreferences(NATIVE_FEATURES_PREFS, Context.MODE_PRIVATE)
+            if (prefs.getString(KEY_NATIVE_FINGERPRINT, null) != android.os.Build.FINGERPRINT) {
+                return null
+            }
+            val result = LinkedHashMap<ExclusiveFeature, FeatureSupportState>()
+            for (feature in ExclusiveFeature.entries) {
+                val key = stateKey(feature)
+                if (prefs.contains(key)) {
+                    result[feature] = FeatureSupportState.fromCode(
+                        prefs.getInt(key, FeatureSupportState.UNLOCKABLE.code)
+                    )
+                }
+            }
+            return result.takeIf { it.isNotEmpty() }
+        }
     }
 }

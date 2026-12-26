@@ -24,10 +24,19 @@ An LSPosed module that adds customization features to the **HyperOS game sidebar
 - **Bypass charging quick toggle card**:
   - full-width card below Network Acceleration / Memory Optimization with responsive portrait & landscape layout, vector plug icon, and capsule switch (`Off / On`);
   - controls hardware bypass charging directly without interfering with stock automatic in-game activation, with bidirectional sync to HyperOS's floating "Smart charging active" notification.
-- **Custom background**:
-  - separate portrait / landscape sidebar **image or video** backgrounds and adjustable opacity, both supporting interactive pan & pinch-zoom cropping;
-  - automatically captures the real sidebar aspect ratio and previews the actual UI screenshot with live video preview;
-  - one-tap reset to defaults with confirmation dialogs.
+- **Custom backgrounds (Game & Video Sidebars)**:
+  - separate portrait / landscape backgrounds & opacity for both Game Sidebar and Video Toolbox, with one-tap bidirectional sync;
+  - multi-image gallery (up to 20 per orientation) with in-app Miuix album picker (auto-dimming already-added photos), album slideshow (sequential / random per open), tap-to-switch, and long-press multi-select deletion;
+  - video background history (up to 20), lossless range trimmer for videos >50 MB with real-time size estimation, and **playback position memory with last-frame seamless resume**;
+  - full-bleed rendering across top tabs and secondary tool pages ("More tools"), and crisp blur-free rendering inside Video Toolbox.
+- **Dynamic text/icon colors & custom fonts**:
+  - three modes (`Stock default`, `Auto dynamic colors`, `Custom colors`) for both Game and Video Sidebars;
+  - dynamic color extraction computes perceived luminance (accounting for opacity over frosted glass) and extracts a harmonious accent hue, with optional real-time video frame tracking and busy-background contrast shadow boost;
+  - supports importing `.ttf` / `.otf` custom fonts with live in-app preview.
+- **Exclusive feature unlocks (Game Toolbox & Video Toolbox)**:
+  - automatically probes native support and hardware capabilities so native or unsupported toggles are clearly indicated;
+  - Game Toolbox: Gunsight, Auto-Combo blacklist removal, Game Immersive Audio whitelist (requires System Framework scope), UPQ / VRS (requires Joyose scope), Gyro Boost, Display Style / Game HDR, Wild Boost, Dynamic Performance, Screen-off Hangup, Auto Brightness Optimization, Wi-Fi Low Latency, and Disable Secondary SIM;
+  - Video Toolbox & Audio: Screen-off Playback, Display Style & Full Display Style, Theatre Mode, Dual-Core Visual, MEMC, AI Super-Resolution, AI Picture Enhancement, Dolby Vision, Dolby Atmos, Xiaomi Immersive Sound, Head Tracking & whitelist, and 3D Surround / Vocal Enhancement.
 - **Miuix UI & Appearance customization**:
   - home status card and device information;
   - "Customization" sub-menu organizing curve chart, display metrics, custom background, and reset controls with instant live config sync;
@@ -40,7 +49,7 @@ An LSPosed module that adds customization features to the **HyperOS game sidebar
 
 - Android 12+ (API 31+; real-time top/bottom bar blur requires Android 13+)
 - LSPosed with libxposed API 102
-- Scope: `com.miui.securitycenter`
+- Scope: `com.miui.securitycenter` (required); optional `System Framework (android)` for Game Audio Whitelist and `Joyose (com.xiaomi.joyose)` for UPQ / VRS
 - A modern HyperOS Game Toolbox that supports `GameToolboxMainView.setRootView(...)`
 - Root is only required for the app's "Restart scope" feature; the module itself does not require root
 

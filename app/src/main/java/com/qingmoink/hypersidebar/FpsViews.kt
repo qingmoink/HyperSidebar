@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
 import android.view.Gravity
@@ -15,6 +16,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.ceil
 import kotlin.math.roundToInt
+
+internal data class ChartSample(val value: Float, val atMs: Long)
 
 /**
  * The top 1-minute curve card:
@@ -42,6 +45,9 @@ internal class FpsCardView(
     private val suffixView: TextView
     private val density = context.resources.displayMetrics.density
     private var currentMode: ChartMetric = ChartMetric.FPS
+    private val origValueColor = typography.valueColor
+    private val origLabelTypeface = typography.labelTypeface
+    private val origValueTypeface = typography.valueTypeface
 
     init {
         orientation = LinearLayout.HORIZONTAL
@@ -197,6 +203,48 @@ internal class FpsCardView(
         }
     }
 
+    fun applyAppearance(palette: SidebarPalette?, typeface: Typeface?) {
+        val labelTf = typeface?.let { Typeface.create(it, origLabelTypeface?.style ?: Typeface.NORMAL) }
+            ?: origLabelTypeface
+        val valueTf = typeface?.let { Typeface.create(it, origValueTypeface?.style ?: Typeface.BOLD) }
+            ?: origValueTypeface
+        labelView.typeface = labelTf
+        suffixView.typeface = labelTf
+        numberView.typeface = valueTf
+        customNumberView.typeface = valueTf
+
+        if (palette != null) {
+            labelView.setTextColor(palette.secondaryText)
+            suffixView.setTextColor(palette.secondaryText)
+            numberView.setTextColor(palette.primaryText)
+            customNumberView.setTextColor(palette.primaryText)
+            val shadowR = if (palette.needsContrastShadow) 3.5f else 0f
+            val shadowC = if (palette.needsContrastShadow) palette.shadowColor else Color.TRANSPARENT
+            labelView.setShadowLayer(shadowR, 0f, 1f, shadowC)
+            suffixView.setShadowLayer(shadowR, 0f, 1f, shadowC)
+            numberView.setShadowLayer(shadowR, 0f, 1f, shadowC)
+            customNumberView.setShadowLayer(shadowR, 0f, 1f, shadowC)
+            (background as? GradientDrawable)?.apply {
+                setColor(palette.cardOverlayBg)
+                setStroke(dp(1), palette.cardBorder)
+            }
+        } else {
+            labelView.setTextColor(withAlpha(origValueColor, 0.82f))
+            suffixView.setTextColor(withAlpha(origValueColor, 0.82f))
+            numberView.setTextColor(origValueColor)
+            customNumberView.setTextColor(origValueColor)
+            labelView.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+            suffixView.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+            numberView.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+            customNumberView.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+            (background as? GradientDrawable)?.apply {
+                setColor(Color.argb(22, 255, 255, 255))
+                setStroke(dp(1), Color.argb(40, 255, 255, 255))
+            }
+        }
+        chart.applyAppearance(palette, typeface)
+    }
+
     private fun dp(value: Int): Int =
         (value * density + 0.5f).toInt()
 
@@ -234,6 +282,9 @@ internal class FpsChartView(context: Context) : View(context) {
     private val areaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(125, 255, 255, 255)
         textAlign = Paint.Align.RIGHT
@@ -244,7 +295,7 @@ internal class FpsChartView(context: Context) : View(context) {
         textAlign = Paint.Align.LEFT
         textSize = 9f * density
     }
-    private var samples: List<Float> = emptyList()
+    private var samples: List<ChartSample> = emptyList()
     private var performancePalette = true
     private var mode: ChartMetric = ChartMetric.FPS
     private val box = RectF()
@@ -261,7 +312,7 @@ internal class FpsChartView(context: Context) : View(context) {
         invalidate()
     }
 
-    fun setSamples(values: List<Float>) {
+    fun setSamples(values: List<ChartSample>) {
         samples = values.toList()
         invalidate()
     }
@@ -270,6 +321,34 @@ internal class FpsChartView(context: Context) : View(context) {
         if (performancePalette == performance) return
         performancePalette = performance
         updateAreaShader()
+        invalidate()
+    }
+
+    fun applyAppearance(palette: SidebarPalette?, typeface: Typeface?) {
+        val tf = typeface ?: Typeface.DEFAULT
+        labelPaint.typeface = tf
+        axisPaint.typeface = tf
+        if (palette != null) {
+            backgroundPaint.color = if (palette.isLightBackground) {
+                Color.argb(72, 255, 255, 255)
+            } else {
+                Color.argb(74, 0, 0, 0)
+            }
+            borderPaint.color = palette.cardBorder
+            gridPaint.color = if (palette.isLightBackground) {
+                Color.argb(28, 0, 0, 0)
+            } else {
+                Color.argb(20, 255, 255, 255)
+            }
+            labelPaint.color = palette.secondaryText
+            axisPaint.color = palette.secondaryText
+        } else {
+            backgroundPaint.color = Color.argb(64, 0, 0, 0)
+            borderPaint.color = Color.argb(44, 255, 255, 255)
+            gridPaint.color = Color.argb(18, 255, 255, 255)
+            labelPaint.color = Color.argb(125, 255, 255, 255)
+            axisPaint.color = Color.argb(145, 255, 255, 255)
+        }
         invalidate()
     }
 
@@ -299,8 +378,9 @@ internal class FpsChartView(context: Context) : View(context) {
         var maxSample = Float.NEGATIVE_INFINITY
         var minSample = Float.POSITIVE_INFINITY
         for (sample in samples) {
-            if (sample > maxSample) maxSample = sample
-            if (sample < minSample) minSample = sample
+            val v = sample.value
+            if (v > maxSample) maxSample = v
+            if (v < minSample) minSample = v
         }
         val safeMax = if (maxSample.isFinite()) maxSample else 0f
         val safeMin = if (minSample.isFinite()) minSample else 0f
@@ -393,16 +473,27 @@ internal class FpsChartView(context: Context) : View(context) {
         }
 
         if (samples.isNotEmpty()) {
-            val step = (right - left) / 59f
             val count = samples.size
-            val startX = right - (count - 1) * step
+            val windowEnd = samples.last().atMs
+            val windowStart = windowEnd - CHART_WINDOW_MS
+            val plotWidth = right - left
+            val windowSpan = CHART_WINDOW_MS.toFloat()
             path.reset()
             areaPath.reset()
+            var firstX = right
+            var lastX = right
+            var lastY = bottom
             for (i in 0 until count) {
-                val x = startX + i * step
-                val ratio = ((samples[i] - minScale) / span).coerceIn(0f, 1f)
+                val sample = samples[i]
+                val x = if (count == 1) {
+                    right
+                } else {
+                    left + ((sample.atMs - windowStart).toFloat() / windowSpan) * plotWidth
+                }
+                val ratio = ((sample.value - minScale) / span).coerceIn(0f, 1f)
                 val y = bottom - ratio * (bottom - top)
                 if (i == 0) {
+                    firstX = x
                     path.moveTo(x, y)
                     areaPath.moveTo(x, bottom)
                     areaPath.lineTo(x, y)
@@ -410,9 +501,11 @@ internal class FpsChartView(context: Context) : View(context) {
                     path.lineTo(x, y)
                     areaPath.lineTo(x, y)
                 }
+                lastX = x
+                lastY = y
             }
-            areaPath.lineTo(right, bottom)
-            areaPath.lineTo(startX, bottom)
+            areaPath.lineTo(lastX, bottom)
+            areaPath.lineTo(firstX, bottom)
             areaPath.close()
             val save = canvas.save()
             canvas.clipRect(left, top - 1f, right + 1f, bottom + 1f)
@@ -426,9 +519,9 @@ internal class FpsChartView(context: Context) : View(context) {
                 canvas.drawPath(areaPath, areaPaint)
                 canvas.drawPath(path, linePaint)
             }
-            val lastY = bottom - ((samples.last() - minScale) / span).coerceIn(0f, 1f) * (bottom - top)
-            canvas.drawCircle(right, lastY, 2.2f * density, linePaint)
             canvas.restoreToCount(save)
+            dotPaint.color = modeEndColor()
+            canvas.drawCircle(right, lastY, 2.2f * density, dotPaint)
         }
 
         // Small scale labels make the chart readable at a glance.
@@ -438,5 +531,9 @@ internal class FpsChartView(context: Context) : View(context) {
         canvas.drawText(formatAxisValue(midScale), 6f * density, (top + bottom) / 2f + text / 2f, axisPaint)
         canvas.drawText(formatAxisValue(minScale), 6f * density, bottom, axisPaint)
         canvas.drawText("1min", right, top + labelPaint.textSize, labelPaint)
+    }
+
+    companion object {
+        private const val CHART_WINDOW_MS = 60_000L
     }
 }

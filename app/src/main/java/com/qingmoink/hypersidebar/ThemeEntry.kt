@@ -34,8 +34,11 @@ import java.util.WeakHashMap
  * version-sensitive than hooking the obfuscated container class itself.
  */
 class ThemeEntry : XposedModule() {
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler: Handler by lazy(LazyThreadSafetyMode.NONE) {
+        Handler(Looper.getMainLooper())
+    }
     private val sessions = WeakHashMap<ViewGroup, PanelTheme>()
+    private val videoSessions = WeakHashMap<ViewGroup, Boolean>()
     private var remotePrefs: SharedPreferences? = null
     private var prefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     @Volatile
@@ -47,29 +50,419 @@ class ThemeEntry : XposedModule() {
     @Volatile
     private var chartMetric: ChartMetric = ChartMetric.DEFAULT
     @Volatile
+    private var unlockedFeatures: Set<ExclusiveFeature> = emptySet()
+    @Volatile
+    private var nativeFeaturesReported = false
+    private val probingNative = ThreadLocal<Boolean>()
+    @Volatile
     private var liveBackgroundEnabled: Boolean? = null
     @Volatile
     private var liveBackgroundOpacity: Float? = null
     @Volatile
+    private var liveBackgroundSyncMode: BackgroundSyncMode? = null
+    @Volatile
+    private var liveVideoResumePosition: Boolean? = null
+    @Volatile
     private var liveBackgroundRevision: Int = -1
     @Volatile
-    private var livePortraitSet: Boolean? = null
-    @Volatile
-    private var liveLandscapeSet: Boolean? = null
-    @Volatile
-    private var livePortraitType: BackgroundMediaType? = null
-    @Volatile
-    private var liveLandscapeType: BackgroundMediaType? = null
-    @Volatile
-    private var livePortraitVideoCrop: VideoCropRect? = null
-    @Volatile
-    private var liveLandscapeVideoCrop: VideoCropRect? = null
+    private var liveStyleConfig: SidebarStyleConfig? = null
+    private val liveSlots = java.util.concurrent.ConcurrentHashMap<String, LiveBgSlot>()
+    private val slideStates = HashMap<String, SlideState>()
+    private val slideRandom = java.util.Random()
     private val backgroundGeneration = WeakHashMap<ViewGroup, Int>()
     private val previewCaptureKeys = WeakHashMap<ViewGroup, String>()
+    private val activeBgSources = WeakHashMap<ViewGroup, ActiveBgSource>()
+
+    private data class ActiveBgSource(
+        val bitmap: Bitmap?,
+        val opacity: Float,
+        val isVideo: Boolean
+    )
+
+    private data class LiveBgSlot(
+        val opacity: Float,
+        val slotSet: Boolean,
+        val mediaType: BackgroundMediaType,
+        val videoCrop: VideoCropRect,
+        val gallery: List<String>,
+        val activeImage: String?,
+        val slideshowEnabled: Boolean,
+        val slideshowOrder: SlideshowOrder,
+        val videoEnabled: Boolean,
+        val videoSet: Boolean,
+        val useDefault: Boolean
+    )
+
+    private data class SlideState(
+        var index: Int = -1,
+        var currentId: String? = null,
+        var lastAdvanceMs: Long = 0L
+    )
+
+    private data class SlotKeys(
+        val id: String,
+        val target: SidebarTarget,
+        val isLandscape: Boolean,
+        val opacityKey: String,
+        val setKey: String,
+        val typeKey: String,
+        val videoCropKey: String,
+        val galleryKey: String,
+        val activeImageKey: String,
+        val slideshowEnabledKey: String,
+        val slideshowOrderKey: String,
+        val videoEnabledKey: String,
+        val videoSetKey: String,
+        val useDefaultKey: String,
+        val legacyFile: String,
+        val videoFile: String,
+        val videoPosterFile: String
+    )
+
+    private fun slotKeysFor(target: SidebarTarget, isLandscape: Boolean): SlotKeys = when (target) {
+        SidebarTarget.GAME -> if (isLandscape) {
+            SlotKeys(
+                id = "game_land",
+                target = SidebarTarget.GAME,
+                isLandscape = true,
+                opacityKey = ThemePrefs.KEY_LANDSCAPE_OPACITY,
+                setKey = ThemePrefs.KEY_LANDSCAPE_SET,
+                typeKey = ThemePrefs.KEY_LANDSCAPE_TYPE,
+                videoCropKey = ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP,
+                galleryKey = ThemePrefs.KEY_LANDSCAPE_GALLERY,
+                activeImageKey = ThemePrefs.KEY_LANDSCAPE_ACTIVE_IMAGE,
+                slideshowEnabledKey = ThemePrefs.KEY_LANDSCAPE_SLIDESHOW_ENABLED,
+                slideshowOrderKey = ThemePrefs.KEY_LANDSCAPE_SLIDESHOW_ORDER,
+                videoEnabledKey = ThemePrefs.KEY_LANDSCAPE_VIDEO_ENABLED,
+                videoSetKey = ThemePrefs.KEY_LANDSCAPE_VIDEO_SET,
+                useDefaultKey = ThemePrefs.KEY_LANDSCAPE_USE_DEFAULT,
+                legacyFile = ThemePrefs.LANDSCAPE_FILE,
+                videoFile = ThemePrefs.LANDSCAPE_VIDEO_FILE,
+                videoPosterFile = ThemePrefs.LANDSCAPE_VIDEO_POSTER_FILE
+            )
+        } else {
+            SlotKeys(
+                id = "game_port",
+                target = SidebarTarget.GAME,
+                isLandscape = false,
+                opacityKey = ThemePrefs.KEY_PORTRAIT_OPACITY,
+                setKey = ThemePrefs.KEY_PORTRAIT_SET,
+                typeKey = ThemePrefs.KEY_PORTRAIT_TYPE,
+                videoCropKey = ThemePrefs.KEY_PORTRAIT_VIDEO_CROP,
+                galleryKey = ThemePrefs.KEY_PORTRAIT_GALLERY,
+                activeImageKey = ThemePrefs.KEY_PORTRAIT_ACTIVE_IMAGE,
+                slideshowEnabledKey = ThemePrefs.KEY_PORTRAIT_SLIDESHOW_ENABLED,
+                slideshowOrderKey = ThemePrefs.KEY_PORTRAIT_SLIDESHOW_ORDER,
+                videoEnabledKey = ThemePrefs.KEY_PORTRAIT_VIDEO_ENABLED,
+                videoSetKey = ThemePrefs.KEY_PORTRAIT_VIDEO_SET,
+                useDefaultKey = ThemePrefs.KEY_PORTRAIT_USE_DEFAULT,
+                legacyFile = ThemePrefs.PORTRAIT_FILE,
+                videoFile = ThemePrefs.PORTRAIT_VIDEO_FILE,
+                videoPosterFile = ThemePrefs.PORTRAIT_VIDEO_POSTER_FILE
+            )
+        }
+        SidebarTarget.VIDEO -> if (isLandscape) {
+            SlotKeys(
+                id = "video_land",
+                target = SidebarTarget.VIDEO,
+                isLandscape = true,
+                opacityKey = ThemePrefs.KEY_VIDEO_LANDSCAPE_OPACITY,
+                setKey = ThemePrefs.KEY_VIDEO_LANDSCAPE_SET,
+                typeKey = ThemePrefs.KEY_VIDEO_LANDSCAPE_TYPE,
+                videoCropKey = ThemePrefs.KEY_VIDEO_LANDSCAPE_VIDEO_CROP,
+                galleryKey = ThemePrefs.KEY_VIDEO_LANDSCAPE_GALLERY,
+                activeImageKey = ThemePrefs.KEY_VIDEO_LANDSCAPE_ACTIVE_IMAGE,
+                slideshowEnabledKey = ThemePrefs.KEY_VIDEO_LANDSCAPE_SLIDESHOW_ENABLED,
+                slideshowOrderKey = ThemePrefs.KEY_VIDEO_LANDSCAPE_SLIDESHOW_ORDER,
+                videoEnabledKey = ThemePrefs.KEY_VIDEO_LANDSCAPE_VIDEO_ENABLED,
+                videoSetKey = ThemePrefs.KEY_VIDEO_LANDSCAPE_VIDEO_SET,
+                useDefaultKey = ThemePrefs.KEY_VIDEO_LANDSCAPE_USE_DEFAULT,
+                legacyFile = ThemePrefs.VIDEO_LANDSCAPE_FILE,
+                videoFile = ThemePrefs.VIDEO_LANDSCAPE_VIDEO_FILE,
+                videoPosterFile = ThemePrefs.VIDEO_LANDSCAPE_VIDEO_POSTER_FILE
+            )
+        } else {
+            SlotKeys(
+                id = "video_port",
+                target = SidebarTarget.VIDEO,
+                isLandscape = false,
+                opacityKey = ThemePrefs.KEY_VIDEO_PORTRAIT_OPACITY,
+                setKey = ThemePrefs.KEY_VIDEO_PORTRAIT_SET,
+                typeKey = ThemePrefs.KEY_VIDEO_PORTRAIT_TYPE,
+                videoCropKey = ThemePrefs.KEY_VIDEO_PORTRAIT_VIDEO_CROP,
+                galleryKey = ThemePrefs.KEY_VIDEO_PORTRAIT_GALLERY,
+                activeImageKey = ThemePrefs.KEY_VIDEO_PORTRAIT_ACTIVE_IMAGE,
+                slideshowEnabledKey = ThemePrefs.KEY_VIDEO_PORTRAIT_SLIDESHOW_ENABLED,
+                slideshowOrderKey = ThemePrefs.KEY_VIDEO_PORTRAIT_SLIDESHOW_ORDER,
+                videoEnabledKey = ThemePrefs.KEY_VIDEO_PORTRAIT_VIDEO_ENABLED,
+                videoSetKey = ThemePrefs.KEY_VIDEO_PORTRAIT_VIDEO_SET,
+                useDefaultKey = ThemePrefs.KEY_VIDEO_PORTRAIT_USE_DEFAULT,
+                legacyFile = ThemePrefs.VIDEO_PORTRAIT_FILE,
+                videoFile = ThemePrefs.VIDEO_PORTRAIT_VIDEO_FILE,
+                videoPosterFile = ThemePrefs.VIDEO_PORTRAIT_VIDEO_POSTER_FILE
+            )
+        }
+    }
+
+    private fun allSlotKeys(): List<SlotKeys> = listOf(
+        slotKeysFor(SidebarTarget.GAME, isLandscape = false),
+        slotKeysFor(SidebarTarget.GAME, isLandscape = true),
+        slotKeysFor(SidebarTarget.VIDEO, isLandscape = false),
+        slotKeysFor(SidebarTarget.VIDEO, isLandscape = true)
+    )
+
+    private fun readSlotFromPrefs(p: SharedPreferences, keys: SlotKeys, fallbackOpacity: Float): LiveBgSlot {
+        val defaultOp = if (keys.target == SidebarTarget.GAME) fallbackOpacity else ThemePrefs.DEFAULT_BACKGROUND_OPACITY
+        val slotSet = p.getBoolean(keys.setKey, false)
+        val mediaType = BackgroundMediaType.parse(p.getString(keys.typeKey, null))
+        val videoSet = if (p.contains(keys.videoSetKey)) {
+            p.getBoolean(keys.videoSetKey, false)
+        } else {
+            slotSet && mediaType == BackgroundMediaType.VIDEO
+        }
+        val videoEnabled = if (p.contains(keys.videoEnabledKey)) {
+            p.getBoolean(keys.videoEnabledKey, false)
+        } else {
+            videoSet
+        }
+        return LiveBgSlot(
+            opacity = p.getFloat(keys.opacityKey, defaultOp),
+            slotSet = slotSet,
+            mediaType = mediaType,
+            videoCrop = VideoCropRect.parse(p.getString(keys.videoCropKey, null)),
+            gallery = ThemePrefs.parseGalleryIds(p.getString(keys.galleryKey, null)),
+            activeImage = p.getString(keys.activeImageKey, null),
+            slideshowEnabled = p.getBoolean(keys.slideshowEnabledKey, false),
+            slideshowOrder = SlideshowOrder.parse(p.getString(keys.slideshowOrderKey, null)),
+            videoEnabled = videoEnabled,
+            videoSet = videoSet,
+            useDefault = p.getBoolean(keys.useDefaultKey, false)
+        )
+    }
+
+    private fun readSlotFromBundle(bundle: android.os.Bundle, keys: SlotKeys, fallbackOpacity: Float): LiveBgSlot {
+        val prev = liveSlots[keys.id]
+        val defaultOp = if (keys.target == SidebarTarget.GAME) fallbackOpacity else ThemePrefs.DEFAULT_BACKGROUND_OPACITY
+        val slotSet = if (bundle.containsKey(keys.setKey)) {
+            bundle.getBoolean(keys.setKey, false)
+        } else {
+            prev?.slotSet ?: false
+        }
+        val mediaType = if (bundle.containsKey(keys.typeKey)) {
+            BackgroundMediaType.parse(bundle.getString(keys.typeKey))
+        } else {
+            prev?.mediaType ?: BackgroundMediaType.IMAGE
+        }
+        val videoSet = if (bundle.containsKey(keys.videoSetKey)) {
+            bundle.getBoolean(keys.videoSetKey, false)
+        } else {
+            prev?.videoSet ?: (slotSet && mediaType == BackgroundMediaType.VIDEO)
+        }
+        val videoEnabled = if (bundle.containsKey(keys.videoEnabledKey)) {
+            bundle.getBoolean(keys.videoEnabledKey, false)
+        } else {
+            prev?.videoEnabled ?: videoSet
+        }
+        return LiveBgSlot(
+            opacity = bundle.getFloat(keys.opacityKey, prev?.opacity ?: defaultOp),
+            slotSet = slotSet,
+            mediaType = mediaType,
+            videoCrop = if (bundle.containsKey(keys.videoCropKey)) {
+                VideoCropRect.parse(bundle.getString(keys.videoCropKey))
+            } else {
+                prev?.videoCrop ?: VideoCropRect.DEFAULT
+            },
+            gallery = if (bundle.containsKey(keys.galleryKey)) {
+                ThemePrefs.parseGalleryIds(bundle.getString(keys.galleryKey))
+            } else {
+                prev?.gallery ?: emptyList()
+            },
+            activeImage = if (bundle.containsKey(keys.activeImageKey)) {
+                bundle.getString(keys.activeImageKey)
+            } else {
+                prev?.activeImage
+            },
+            slideshowEnabled = if (bundle.containsKey(keys.slideshowEnabledKey)) {
+                bundle.getBoolean(keys.slideshowEnabledKey, false)
+            } else {
+                prev?.slideshowEnabled ?: false
+            },
+            slideshowOrder = if (bundle.containsKey(keys.slideshowOrderKey)) {
+                SlideshowOrder.parse(bundle.getString(keys.slideshowOrderKey))
+            } else {
+                prev?.slideshowOrder ?: SlideshowOrder.DEFAULT
+            },
+            videoEnabled = videoEnabled,
+            videoSet = videoSet,
+            useDefault = if (bundle.containsKey(keys.useDefaultKey)) {
+                bundle.getBoolean(keys.useDefaultKey, false)
+            } else {
+                prev?.useDefault ?: false
+            }
+        )
+    }
+
+    private fun readStyleConfigFromPrefs(p: SharedPreferences): SidebarStyleConfig {
+        return SidebarStyleConfig(
+            mode = SidebarStyleMode.parse(p.getString(ThemePrefs.KEY_STYLE_MODE, null)),
+            videoRealtime = p.getBoolean(ThemePrefs.KEY_STYLE_VIDEO_REALTIME, true),
+            contrastBoost = p.getBoolean(ThemePrefs.KEY_STYLE_CONTRAST_BOOST, true),
+            customTextColor = p.getInt(ThemePrefs.KEY_STYLE_TEXT_COLOR, ThemePrefs.DEFAULT_STYLE_TEXT_COLOR),
+            customSubtextColor = p.getInt(ThemePrefs.KEY_STYLE_SUBTEXT_COLOR, ThemePrefs.DEFAULT_STYLE_SUBTEXT_COLOR),
+            customIconColor = p.getInt(ThemePrefs.KEY_STYLE_ICON_COLOR, ThemePrefs.DEFAULT_STYLE_ICON_COLOR),
+            customAccentColor = p.getInt(ThemePrefs.KEY_STYLE_ACCENT_COLOR, ThemePrefs.DEFAULT_STYLE_ACCENT_COLOR),
+            customFontEnabled = p.getBoolean(ThemePrefs.KEY_CUSTOM_FONT_ENABLED, false),
+            styleRevision = p.getInt(ThemePrefs.KEY_STYLE_REVISION, 0)
+        )
+    }
+
+    private fun readStyleConfigFromBundle(b: android.os.Bundle): SidebarStyleConfig {
+        val prev = liveStyleConfig ?: SidebarStyleConfig()
+        return SidebarStyleConfig(
+            mode = if (b.containsKey(ThemePrefs.KEY_STYLE_MODE)) {
+                SidebarStyleMode.parse(b.getString(ThemePrefs.KEY_STYLE_MODE))
+            } else prev.mode,
+            videoRealtime = b.getBoolean(ThemePrefs.KEY_STYLE_VIDEO_REALTIME, prev.videoRealtime),
+            contrastBoost = b.getBoolean(ThemePrefs.KEY_STYLE_CONTRAST_BOOST, prev.contrastBoost),
+            customTextColor = b.getInt(ThemePrefs.KEY_STYLE_TEXT_COLOR, prev.customTextColor),
+            customSubtextColor = b.getInt(ThemePrefs.KEY_STYLE_SUBTEXT_COLOR, prev.customSubtextColor),
+            customIconColor = b.getInt(ThemePrefs.KEY_STYLE_ICON_COLOR, prev.customIconColor),
+            customAccentColor = b.getInt(ThemePrefs.KEY_STYLE_ACCENT_COLOR, prev.customAccentColor),
+            customFontEnabled = b.getBoolean(ThemePrefs.KEY_CUSTOM_FONT_ENABLED, prev.customFontEnabled),
+            styleRevision = b.getInt(ThemePrefs.KEY_STYLE_REVISION, prev.styleRevision)
+        )
+    }
+
+    private fun isStylePrefKey(key: String?): Boolean {
+        return key == ThemePrefs.KEY_STYLE_MODE ||
+            key == ThemePrefs.KEY_STYLE_VIDEO_REALTIME ||
+            key == ThemePrefs.KEY_STYLE_CONTRAST_BOOST ||
+            key == ThemePrefs.KEY_STYLE_TEXT_COLOR ||
+            key == ThemePrefs.KEY_STYLE_SUBTEXT_COLOR ||
+            key == ThemePrefs.KEY_STYLE_ICON_COLOR ||
+            key == ThemePrefs.KEY_STYLE_ACCENT_COLOR ||
+            key == ThemePrefs.KEY_CUSTOM_FONT_ENABLED ||
+            key == ThemePrefs.KEY_CUSTOM_FONT_NAME ||
+            key == ThemePrefs.KEY_STYLE_REVISION
+    }
+
+    private fun currentStyleConfig(): SidebarStyleConfig {
+        return liveStyleConfig ?: currentPrefs()?.let { readStyleConfigFromPrefs(it) }
+            ?: SidebarStyleConfig()
+    }
+
+    private fun applyAppearanceForRoot(
+        root: ViewGroup,
+        sourceBitmap: Bitmap?,
+        opacity: Float,
+        isVideo: Boolean
+    ) {
+        activeBgSources[root] = ActiveBgSource(sourceBitmap, opacity, isVideo)
+        if (!themeEnabled) {
+            SidebarAppearance.clear(root)
+            return
+        }
+        val config = currentStyleConfig()
+        if (!config.customFontEnabled) {
+            SidebarAppearance.apply(root, config, sourceBitmap, opacity, isVideo)
+            return
+        }
+        val appCtx = root.context.applicationContext ?: root.context
+        Thread {
+            SidebarAppearance.loadRemoteTypeface(appCtx, config.styleRevision) {
+                openRemoteFileOrNull(ThemePrefs.CUSTOM_FONT_REMOTE_FILE)
+            }
+            mainHandler.post {
+                if (themeEnabled) {
+                    val latest = activeBgSources[root]
+                    SidebarAppearance.apply(
+                        root = root,
+                        config = currentStyleConfig(),
+                        sourceBitmap = latest?.bitmap ?: sourceBitmap,
+                        opacity = latest?.opacity ?: opacity,
+                        isVideo = latest?.isVideo ?: isVideo
+                    )
+                }
+            }
+        }.start()
+    }
+
+    private fun reapplyStyles() {
+        val allRoots = LinkedHashSet<ViewGroup>().apply {
+            addAll(sessions.keys)
+            addAll(videoSessions.keys)
+        }
+        for (root in allRoots) {
+            val src = activeBgSources[root]
+            applyAppearanceForRoot(
+                root = root,
+                sourceBitmap = src?.bitmap,
+                opacity = src?.opacity ?: ThemePrefs.DEFAULT_BACKGROUND_OPACITY,
+                isVideo = src?.isVideo ?: false
+            )
+        }
+    }
+
+    private fun isBackgroundPrefKey(key: String?): Boolean {
+        if (key == null) return false
+        if (key == ThemePrefs.KEY_BACKGROUND_ENABLED ||
+            key == ThemePrefs.KEY_BACKGROUND_OPACITY ||
+            key == ThemePrefs.KEY_BACKGROUND_REVISION ||
+            key == ThemePrefs.KEY_BACKGROUND_SYNC_MODE ||
+            key == ThemePrefs.KEY_VIDEO_RESUME_POSITION
+        ) return true
+        return allSlotKeys().any { s ->
+            key == s.opacityKey || key == s.setKey || key == s.typeKey ||
+                key == s.videoCropKey || key == s.galleryKey || key == s.activeImageKey ||
+                key == s.slideshowEnabledKey || key == s.slideshowOrderKey ||
+                key == s.videoEnabledKey || key == s.videoSetKey || key == s.useDefaultKey
+        }
+    }
+
+    @Volatile
+    private var inSystemServer = false
+    @Volatile
+    private var inJoyose = false
+    @Volatile
+    private var lastSystemPrefsAttemptMs = 0L
+    private val systemPrefsLock = Any()
+
+    override fun onSystemServerStarting(param: XposedModuleInterface.SystemServerStartingParam) {
+        inSystemServer = true
+        // Never call getRemotePreferences() synchronously during system_server early boot;
+        // initialize lazily on first hook callback once system services & LSPosed are ready.
+        GameAudioWhitelistHook.install(this, param.classLoader) {
+            if (remotePrefs == null) {
+                synchronized(systemPrefsLock) {
+                    if (remotePrefs == null) {
+                        val now = android.os.SystemClock.uptimeMillis()
+                        if (now - lastSystemPrefsAttemptMs >= 5_000L) {
+                            lastSystemPrefsAttemptMs = now
+                            initRemotePreferences()
+                        }
+                    }
+                }
+            }
+            themeEnabled && (ExclusiveFeature.GAME_AUDIO_WHITELIST in unlockedFeatures)
+        }
+    }
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
+        if (param.packageName == JOYOSE_PACKAGE) {
+            inJoyose = true
+            initRemotePreferences()
+            JoyoseGpuHook.install(
+                xposed = this,
+                classLoader = param.classLoader,
+                isUpqEnabled = { isUnlocked(ExclusiveFeature.GAME_UPQ) },
+                isVrsEnabled = { isUnlocked(ExclusiveFeature.GAME_VRS) }
+            )
+            return
+        }
         if (param.packageName != TARGET_PACKAGE) return
         initRemotePreferences()
+        installFeatureUnlockHooks(param.classLoader)
+        installHostNativeProbeHook(param.classLoader)
 
         val contentClass = try {
             Class.forName(CONTENT_CLASS, false, param.classLoader)
@@ -119,6 +512,7 @@ class ThemeEntry : XposedModule() {
         installFrameRatePersistenceHooks(param.classLoader)
         installFrameRatePointHook(param.classLoader)
         installBypassNotificationStopHook(param.classLoader)
+        installVideoToolboxBackgroundHook(param.classLoader)
     }
 
     private fun initRemotePreferences() {
@@ -126,12 +520,39 @@ class ThemeEntry : XposedModule() {
             val prefs = getRemotePreferences(ThemePrefs.GROUP)
             remotePrefs = prefs
             themeEnabled = prefs.getBoolean(ThemePrefs.KEY_ENABLED, true)
-            visibleMetrics = SidebarMetric.parse(prefs.getString(ThemePrefs.KEY_VISIBLE_METRICS, null))
-            detailedCoreUsage = prefs.getBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, false)
-            chartMetric = ChartMetric.parse(prefs.getString(ThemePrefs.KEY_CHART_METRIC, null))
-            ModuleLogger.outputLevel = LogOutputLevel.parse(prefs.getString(ThemePrefs.KEY_LOG_LEVEL, null))
-            FpsRecorder.setActiveChartMetric(null, chartMetric)
+            unlockedFeatures = readUnlockedFeatures(prefs)
+            if (!inSystemServer && !inJoyose) {
+                visibleMetrics = SidebarMetric.parse(prefs.getString(ThemePrefs.KEY_VISIBLE_METRICS, null))
+                detailedCoreUsage = prefs.getBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, false)
+                chartMetric = ChartMetric.parse(prefs.getString(ThemePrefs.KEY_CHART_METRIC, null))
+                ModuleLogger.outputLevel = LogOutputLevel.parse(prefs.getString(ThemePrefs.KEY_LOG_LEVEL, null))
+                FpsRecorder.setActiveChartMetric(null, chartMetric)
+            }
             val listener = SharedPreferences.OnSharedPreferenceChangeListener { p, key ->
+                if (inSystemServer) {
+                    if (key == null ||
+                        key == ThemePrefs.KEY_ENABLED ||
+                        key == ThemePrefs.KEY_UNLOCK_GAME_AUDIO_WHITELIST
+                    ) {
+                        themeEnabled = p.getBoolean(ThemePrefs.KEY_ENABLED, true)
+                        unlockedFeatures = readUnlockedFeatures(p)
+                        GameAudioWhitelistHook.onUnlockStateChanged(
+                            themeEnabled && (ExclusiveFeature.GAME_AUDIO_WHITELIST in unlockedFeatures)
+                        )
+                    }
+                    return@OnSharedPreferenceChangeListener
+                }
+                if (inJoyose) {
+                    if (key == null ||
+                        key == ThemePrefs.KEY_ENABLED ||
+                        key == ThemePrefs.KEY_UNLOCK_GAME_UPQ ||
+                        key == ThemePrefs.KEY_UNLOCK_GAME_VRS
+                    ) {
+                        themeEnabled = p.getBoolean(ThemePrefs.KEY_ENABLED, true)
+                        unlockedFeatures = readUnlockedFeatures(p)
+                    }
+                    return@OnSharedPreferenceChangeListener
+                }
                 when (key) {
                     ThemePrefs.KEY_ENABLED, null -> {
                         themeEnabled = p.getBoolean(ThemePrefs.KEY_ENABLED, true)
@@ -145,6 +566,7 @@ class ThemeEntry : XposedModule() {
                         chartMetric = ChartMetric.parse(
                             p.getString(ThemePrefs.KEY_CHART_METRIC, null)
                         )
+                        unlockedFeatures = readUnlockedFeatures(p)
                         ModuleLogger.outputLevel = LogOutputLevel.parse(
                             p.getString(ThemePrefs.KEY_LOG_LEVEL, null)
                         )
@@ -163,6 +585,14 @@ class ThemeEntry : XposedModule() {
                             "Log output level updated: ${ModuleLogger.outputLevel.key}"
                         )
                     }
+                    in ExclusiveFeature.ALL_KEYS -> {
+                        unlockedFeatures = readUnlockedFeatures(p)
+                        ModuleLogger.xposed(
+                            LogEntryLevel.INFO,
+                            "FeatureUnlock",
+                            "Unlock flags updated: ${unlockedFeatures.joinToString(",") { it.prefKey }}"
+                        )
+                    }
                     ThemePrefs.KEY_VISIBLE_METRICS,
                     ThemePrefs.KEY_DETAILED_CORE_USAGE,
                     ThemePrefs.KEY_CHART_METRIC -> {
@@ -178,35 +608,24 @@ class ThemeEntry : XposedModule() {
                         )
                         mainHandler.post { reapplyVisibleMetrics() }
                     }
-                    ThemePrefs.KEY_BACKGROUND_ENABLED,
-                    ThemePrefs.KEY_BACKGROUND_OPACITY,
-                    ThemePrefs.KEY_BACKGROUND_REVISION,
-                    ThemePrefs.KEY_PORTRAIT_SET,
-                    ThemePrefs.KEY_LANDSCAPE_SET,
-                    ThemePrefs.KEY_PORTRAIT_TYPE,
-                    ThemePrefs.KEY_LANDSCAPE_TYPE,
-                    ThemePrefs.KEY_PORTRAIT_VIDEO_CROP,
-                    ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP -> {
+                    else -> if (isStylePrefKey(key)) {
+                        liveStyleConfig = readStyleConfigFromPrefs(p)
+                        mainHandler.post { reapplyStyles() }
+                    } else if (isBackgroundPrefKey(key)) {
                         liveBackgroundEnabled = p.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false)
-                        liveBackgroundOpacity = p.getFloat(
+                        val fallbackOpacity = p.getFloat(
                             ThemePrefs.KEY_BACKGROUND_OPACITY,
                             ThemePrefs.DEFAULT_BACKGROUND_OPACITY
                         )
+                        liveBackgroundOpacity = fallbackOpacity
+                        liveBackgroundSyncMode = BackgroundSyncMode.parse(
+                            p.getString(ThemePrefs.KEY_BACKGROUND_SYNC_MODE, null)
+                        )
+                        liveVideoResumePosition = p.getBoolean(ThemePrefs.KEY_VIDEO_RESUME_POSITION, false)
                         liveBackgroundRevision = p.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0)
-                        livePortraitSet = p.getBoolean(ThemePrefs.KEY_PORTRAIT_SET, false)
-                        liveLandscapeSet = p.getBoolean(ThemePrefs.KEY_LANDSCAPE_SET, false)
-                        livePortraitType = BackgroundMediaType.parse(
-                            p.getString(ThemePrefs.KEY_PORTRAIT_TYPE, null)
-                        )
-                        liveLandscapeType = BackgroundMediaType.parse(
-                            p.getString(ThemePrefs.KEY_LANDSCAPE_TYPE, null)
-                        )
-                        livePortraitVideoCrop = VideoCropRect.parse(
-                            p.getString(ThemePrefs.KEY_PORTRAIT_VIDEO_CROP, null)
-                        )
-                        liveLandscapeVideoCrop = VideoCropRect.parse(
-                            p.getString(ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP, null)
-                        )
+                        for (slotKeys in allSlotKeys()) {
+                            liveSlots[slotKeys.id] = readSlotFromPrefs(p, slotKeys, fallbackOpacity)
+                        }
                         mainHandler.post { reapplyBackgrounds() }
                     }
                 }
@@ -232,16 +651,488 @@ class ThemeEntry : XposedModule() {
         }
     }
 
+    private fun readUnlockedFeatures(prefs: SharedPreferences): Set<ExclusiveFeature> {
+        val result = LinkedHashSet<ExclusiveFeature>()
+        for (feature in ExclusiveFeature.entries) {
+            if (prefs.getBoolean(feature.prefKey, false)) {
+                result.add(feature)
+            }
+        }
+        return result
+    }
+
+    private fun isUnlocked(feature: ExclusiveFeature): Boolean =
+        themeEnabled && (feature in unlockedFeatures) && probingNative.get() != true
+
+    private fun hasAnyVtbUnlock(): Boolean {
+        if (!themeEnabled || probingNative.get() == true) return false
+        val active = unlockedFeatures
+        if (active.isEmpty()) return false
+        return active.any {
+            it.category == FeatureCategory.VIDEO_TOOLBOX ||
+                it.category == FeatureCategory.VIDEO_AUDIO_ENHANCE
+        }
+    }
+
+    private fun resolveSysPropOverride(key: String?): Boolean? {
+        if (key == null || !themeEnabled || probingNative.get() == true || unlockedFeatures.isEmpty()) {
+            return null
+        }
+        return when (key) {
+            // Game Turbo software / framework properties
+            ThemePrefs.PROP_GAME_GYRO_BOOST ->
+                if (isUnlocked(ExclusiveFeature.GAME_GYRO_BOOST)) true else null
+            ThemePrefs.PROP_GAME_HDR_MTK ->
+                if (isUnlocked(ExclusiveFeature.GAME_HDR)) true else null
+            ThemePrefs.PROP_GAME_DYNAMIC_PERFORMANCE ->
+                if (isUnlocked(ExclusiveFeature.GAME_DYNAMIC_PERFORMANCE)) true else null
+            ThemePrefs.PROP_GAME_SUPPORT_YSRE ->
+                if (isUnlocked(ExclusiveFeature.GAME_UPQ)) true else null
+
+            // Video Toolbox & Audio properties
+            ThemePrefs.PROP_VIDEO_STYLE_SUPPORT ->
+                if (isUnlocked(ExclusiveFeature.VTB_DISPLAY_STYLE)) true else null
+            ThemePrefs.PROP_AUDIO_CINEMA_SUPPORT ->
+                if (isUnlocked(ExclusiveFeature.VTB_THEATRE_MODE)) true else null
+            ThemePrefs.PROP_VIDEO_FRC_VENDOR,
+            ThemePrefs.PROP_VIDEO_FRC_DEBUG,
+            ThemePrefs.PROP_VIDEO_MIMEMC_DEBUG ->
+                if (isUnlocked(ExclusiveFeature.VTB_FRC)) true else null
+            ThemePrefs.PROP_DUAL_DPU_SUPPORT -> {
+                if (!isUnlocked(ExclusiveFeature.VTB_DUAL_CORE_VISUAL)) return null
+                // Avoid overriding <clinit> or Game Turbo's DisplayEnhanceHelper/GameBoxVisionEnhanceUtils,
+                // which would route video FRC to PowerKeeper or fake hardware dual-DPU in Game Turbo.
+                val stack = Throwable().stackTrace
+                val safeForVisualEntry = stack.none { frame ->
+                    frame.methodName == "<clinit>" ||
+                        frame.className.contains("performancetab") ||
+                        frame.className.contains("GameBoxVisionEnhance")
+                }
+                if (safeForVisualEntry) true else null
+            }
+            ThemePrefs.PROP_VIDEO_AIS_DEBUG ->
+                if (isUnlocked(ExclusiveFeature.VTB_SUPER_RES)) true else null
+            ThemePrefs.PROP_VIDEO_VPP_VENDOR,
+            ThemePrefs.PROP_VIDEO_AIE_DEBUG ->
+                if (isUnlocked(ExclusiveFeature.VTB_VPP_AIE)) true else null
+            ThemePrefs.PROP_VIDEO_DVE_DEBUG ->
+                if (isUnlocked(ExclusiveFeature.VTB_DOLBY_VISION)) true else null
+            ThemePrefs.PROP_AUDIO_DOLBY_DAX ->
+                if (isUnlocked(ExclusiveFeature.VTB_AUDIO_DOLBY) ||
+                    isUnlocked(ExclusiveFeature.VTB_THEATRE_MODE)
+                ) true else null
+            ThemePrefs.PROP_AUDIO_SURROUND,
+            ThemePrefs.PROP_AUDIO_VOCAL,
+            ThemePrefs.PROP_AUDIO_SPK_STEREO ->
+                if (isUnlocked(ExclusiveFeature.VTB_AUDIO_SURROUND_VOCAL)) true else null
+            ThemePrefs.PROP_AUDIO_SURROUND_HEADPHONE_ONLY ->
+                if (isUnlocked(ExclusiveFeature.VTB_AUDIO_SURROUND_VOCAL)) false else null
+            else -> null
+        }
+    }
+
+    private fun mergeVppCapabilities(original: IntArray?): IntArray? {
+        if (!hasAnyVtbUnlock()) return original
+        val extra = ArrayList<Int>(5)
+        if (isUnlocked(ExclusiveFeature.VTB_VPP_AIE)) extra.add(ThemePrefs.VPP_CAP_AIE)
+        if (isUnlocked(ExclusiveFeature.VTB_FRC)) extra.add(ThemePrefs.VPP_CAP_FRC)
+        if (isUnlocked(ExclusiveFeature.VTB_SUPER_RES)) extra.add(ThemePrefs.VPP_CAP_AIS_SUPER_RES)
+        if (isUnlocked(ExclusiveFeature.VTB_THEATRE_MODE)) extra.add(ThemePrefs.VPP_CAP_CINEMA_3D_LUT)
+        if (isUnlocked(ExclusiveFeature.VTB_DOLBY_VISION)) extra.add(ThemePrefs.VPP_CAP_DOLBY_VISION)
+        if (extra.isEmpty()) return original
+        val merged = LinkedHashSet<Int>()
+        original?.forEach { merged.add(it) }
+        merged.addAll(extra)
+        return merged.toIntArray()
+    }
+
+    /**
+     * Unlocks device-gated Game Turbo and Video Toolbox features inside
+     * com.miui.securitycenter through Xiaomi's unobfuscated framework APIs:
+     * FeatureParser, SystemProperties, VideoBoxVpp, AudioEffectCenter,
+     * MiEffectUtils, and Android Spatializer.
+     */
+    private fun installFeatureUnlockHooks(classLoader: ClassLoader) {
+        // 1. miui.util.FeatureParser (getBoolean / getStringArray)
+        try {
+            val parserClass = Class.forName("miui.util.FeatureParser", false, classLoader)
+            val getBoolean = parserClass.getMethod(
+                "getBoolean",
+                String::class.java,
+                Boolean::class.javaPrimitiveType
+            )
+            hook(getBoolean)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .setId("hgt-perftheme/feature-unlock-parser")
+                .intercept(XposedInterface.Hooker { chain ->
+                    if (themeEnabled && probingNative.get() != true && unlockedFeatures.isNotEmpty()) {
+                        val key = chain.args.getOrNull(0) as? String
+                        val overrideValue: Boolean? = when (key) {
+                            ThemePrefs.FEATURE_GAME_GUNSIGHT ->
+                                if (isUnlocked(ExclusiveFeature.GAME_GUNSIGHT)) true else null
+                            ThemePrefs.FEATURE_GAME_DISPLAY_MODE ->
+                                if (isUnlocked(ExclusiveFeature.GAME_HDR)) true else null
+                            ThemePrefs.FEATURE_GAME_DISPLAY_HDR ->
+                                if (isUnlocked(ExclusiveFeature.GAME_HDR)) true else null
+                            ThemePrefs.FEATURE_GAME_WILD_BOOST ->
+                                if (isUnlocked(ExclusiveFeature.GAME_WILD_BOOST)) true else null
+                            ThemePrefs.FEATURE_GAME_DIM,
+                            ThemePrefs.FEATURE_GAME_AUTO_BRIGHTNESS_OPT ->
+                                if (isUnlocked(ExclusiveFeature.GAME_AUTO_BRIGHTNESS_OPT)) true else null
+                            ThemePrefs.FEATURE_GAME_WIFI_LOW_LATENCY,
+                            ThemePrefs.FEATURE_GAME_NETWORK_RPS ->
+                                if (isUnlocked(ExclusiveFeature.GAME_WIFI_LOW_LATENCY)) true else null
+                            ThemePrefs.FEATURE_GAME_DISABLE_NDDS_SIM ->
+                                if (isUnlocked(ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM)) true else null
+                            ThemePrefs.FEATURE_REMOVE_SCREEN_OFF_HOLD_ON ->
+                                if (isUnlocked(ExclusiveFeature.VTB_HANGUP) ||
+                                    isUnlocked(ExclusiveFeature.GAME_HANGUP)
+                                ) false else null
+                            ThemePrefs.FEATURE_SUPPORT_HANGUP_SCREEN_OFF ->
+                                if (isUnlocked(ExclusiveFeature.VTB_HANGUP) ||
+                                    isUnlocked(ExclusiveFeature.GAME_HANGUP)
+                                ) true else null
+                            ThemePrefs.FEATURE_VTB_DISPLAY_EFFECT ->
+                                if (isUnlocked(ExclusiveFeature.VTB_DISPLAY_STYLE) ||
+                                    isUnlocked(ExclusiveFeature.VTB_FULL_DISPLAY_STYLE)
+                                ) true else null
+                            ThemePrefs.FEATURE_SIMPLIFIED_COLOR_MODE ->
+                                if (isUnlocked(ExclusiveFeature.VTB_FULL_DISPLAY_STYLE)) false else null
+                            ThemePrefs.FEATURE_VTB_CINEMA_3D_LUT ->
+                                if (isUnlocked(ExclusiveFeature.VTB_THEATRE_MODE)) true else null
+                            ThemePrefs.FEATURE_VIDEO_TOOL_BOX ->
+                                if (hasAnyVtbUnlock()) true else null
+                            else -> null
+                        }
+                        if (overrideValue != null) {
+                            return@Hooker overrideValue
+                        }
+                    }
+                    chain.proceed()
+                })
+            runCatching {
+                val getStringArray = parserClass.getMethod("getStringArray", String::class.java)
+                hook(getStringArray)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/feature-unlock-parser-strarr")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val key = chain.args.getOrNull(0) as? String
+                        if (key == ThemePrefs.FEATURE_WILD_BOOST_REGION_WHITELIST &&
+                            isUnlocked(ExclusiveFeature.GAME_WILD_BOOST)
+                        ) {
+                            return@Hooker null
+                        }
+                        chain.proceed()
+                    })
+            }
+        } catch (t: Throwable) {
+            ModuleLogger.xposed(
+                LogEntryLevel.WARN,
+                "FeatureUnlock",
+                "miui.util.FeatureParser.getBoolean unavailable on this ROM",
+                t
+            )
+        }
+
+        // 2. android.os.SystemProperties (getBoolean / get)
+        try {
+            val sysProps = Class.forName("android.os.SystemProperties", false, classLoader)
+            runCatching {
+                val getBool = sysProps.getMethod(
+                    "getBoolean",
+                    String::class.java,
+                    Boolean::class.javaPrimitiveType
+                )
+                hook(getBool)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/feature-unlock-sysprop-bool")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val override = resolveSysPropOverride(chain.args.getOrNull(0) as? String)
+                        if (override != null) return@Hooker override
+                        chain.proceed()
+                    })
+            }
+            runCatching {
+                val getStrDef = sysProps.getMethod("get", String::class.java, String::class.java)
+                hook(getStrDef)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/feature-unlock-sysprop-str2")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val override = resolveSysPropOverride(chain.args.getOrNull(0) as? String)
+                        if (override != null) return@Hooker override.toString()
+                        chain.proceed()
+                    })
+            }
+            runCatching {
+                val getStr = sysProps.getMethod("get", String::class.java)
+                hook(getStr)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/feature-unlock-sysprop-str1")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val override = resolveSysPropOverride(chain.args.getOrNull(0) as? String)
+                        if (override != null) return@Hooker override.toString()
+                        chain.proceed()
+                    })
+            }
+            runCatching {
+                val getInt = sysProps.getMethod(
+                    "getInt",
+                    String::class.java,
+                    Int::class.javaPrimitiveType
+                )
+                hook(getInt)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/feature-unlock-sysprop-int")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val key = chain.args.getOrNull(0) as? String
+                        val result = chain.proceed() as? Int ?: 0
+                        if (key == ThemePrefs.PROP_VIDEO_BOX_VERSION &&
+                            isUnlocked(ExclusiveFeature.VTB_FULL_DISPLAY_STYLE)
+                        ) {
+                            return@Hooker maxOf(result, 2)
+                        }
+                        result
+                    })
+            }
+        } catch (t: Throwable) {
+            ModuleLogger.xposed(
+                LogEntryLevel.WARN,
+                "FeatureUnlock",
+                "android.os.SystemProperties hook skipped",
+                t
+            )
+        }
+
+        // 3. android.media.VideoBoxVpp (new HyperOS Video Service API)
+        runCatching {
+            val vppClass = Class.forName("android.media.VideoBoxVpp", false, classLoader)
+            runCatching {
+                val getCap = vppClass.getMethod("getVppCapability")
+                hook(getCap)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/feature-unlock-vpp-cap")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val result = chain.proceed() as? IntArray
+                        mergeVppCapabilities(result)
+                    })
+            }
+            runCatching {
+                val getWl = vppClass.getMethod("getWhitelistByClient", String::class.java)
+                hook(getWl)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/feature-unlock-vpp-wl")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val result = chain.proceed() as? IntArray
+                        mergeVppCapabilities(result)
+                    })
+            }
+        }
+
+        // 4. android.media.audiofx.AudioEffectCenter (Dolby / Spatial / Surround / Vocal)
+        runCatching {
+            val audioCenter = Class.forName("android.media.audiofx.AudioEffectCenter", false, classLoader)
+            val isSupported = audioCenter.getMethod("isEffectSupported", String::class.java)
+            hook(isSupported)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .setId("hgt-perftheme/feature-unlock-audio-center")
+                .intercept(XposedInterface.Hooker { chain ->
+                    if (hasAnyVtbUnlock()) {
+                        val effect = chain.args.getOrNull(0) as? String
+                        val unlocked = when (effect) {
+                            "dolby" ->
+                                isUnlocked(ExclusiveFeature.VTB_AUDIO_DOLBY) ||
+                                    isUnlocked(ExclusiveFeature.VTB_THEATRE_MODE)
+                            "spatial" ->
+                                isUnlocked(ExclusiveFeature.VTB_AUDIO_IMMERSIVE) ||
+                                    isUnlocked(ExclusiveFeature.VTB_THEATRE_MODE)
+                            "surround", "surround_level", "vocal" ->
+                                isUnlocked(ExclusiveFeature.VTB_AUDIO_SURROUND_VOCAL)
+                            else -> false
+                        }
+                        if (unlocked) return@Hooker true
+                    }
+                    chain.proceed()
+                })
+        }
+
+        // 5. android.media.audiofx.MiEffectUtils (legacy audio & head-tracking helpers)
+        runCatching {
+            val miEffect = Class.forName("android.media.audiofx.MiEffectUtils", false, classLoader)
+            listOf(
+                "isSupportVideoboxSwitch" to listOf(
+                    ExclusiveFeature.VTB_AUDIO_SURROUND_VOCAL,
+                    ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING,
+                    ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING_WHITELIST,
+                    ExclusiveFeature.VTB_AUDIO_IMMERSIVE
+                ),
+                "isSupport3dSurround" to listOf(ExclusiveFeature.VTB_AUDIO_SURROUND_VOCAL),
+                "isSupportSpatialAudio" to listOf(
+                    ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING,
+                    ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING_WHITELIST
+                ),
+                "isSupportSpatializerforDevices" to listOf(
+                    ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING,
+                    ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING_WHITELIST
+                ),
+                "isSpatialAudioDeviceConnect" to listOf(
+                    ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING_WHITELIST
+                )
+            ).forEach { (methodName, triggers) ->
+                runCatching {
+                    val m = miEffect.getMethod(methodName)
+                    hook(m)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .setId("hgt-perftheme/feature-unlock-mieffect-$methodName")
+                        .intercept(XposedInterface.Hooker { chain ->
+                            if (triggers.any { isUnlocked(it) }) return@Hooker true
+                            chain.proceed()
+                        })
+                }
+            }
+        }
+
+        // 6. android.media.Spatializer.getImmersiveAudioLevel() (API 32+)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S_V2) {
+            runCatching {
+                val spatializer = Class.forName("android.media.Spatializer", false, classLoader)
+                val getLevel = spatializer.getMethod("getImmersiveAudioLevel")
+                hook(getLevel)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/feature-unlock-spatializer")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val result = chain.proceed() as? Int ?: 0
+                        if (result == 0 && (
+                                isUnlocked(ExclusiveFeature.VTB_AUDIO_IMMERSIVE) ||
+                                    isUnlocked(ExclusiveFeature.VTB_THEATRE_MODE)
+                                )
+                        ) {
+                            return@Hooker 1
+                        }
+                        result
+                    })
+            }
+        }
+
+        // 7. UPQModeUtils cooler check bypass & GpuUPQModeUtils game eligibility (Genshin + HSR)
+        runCatching {
+            val upqUtils = Class.forName("com.miui.gamebooster.utils.UPQModeUtils", false, classLoader)
+            val coolerMethod = upqUtils.getDeclaredMethod("e")
+            if (coolerMethod.returnType == Boolean::class.javaPrimitiveType) {
+                coolerMethod.isAccessible = true
+                hook(coolerMethod)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/feature-unlock-upq-cooler")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        if (isUnlocked(ExclusiveFeature.GAME_UPQ)) return@Hooker true
+                        chain.proceed()
+                    })
+            }
+        }
+        runCatching {
+            val gpuUpqUtils = Class.forName(
+                "com.miui.gamebooster.utils.gpu.GpuUPQModeUtils",
+                false,
+                classLoader
+            )
+            val isPkgSupported = gpuUpqUtils.declaredMethods.firstOrNull { m ->
+                m.parameterCount == 1 &&
+                    m.parameterTypes[0] == String::class.java &&
+                    m.returnType == Boolean::class.javaPrimitiveType
+            }
+            if (isPkgSupported != null) {
+                isPkgSupported.isAccessible = true
+                hook(isPkgSupported)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/feature-unlock-upq-gpu-pkg")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val pkg = chain.args.getOrNull(0) as? String
+                        if (isUnlocked(ExclusiveFeature.GAME_UPQ) &&
+                            pkg != null &&
+                            pkg in JoyoseGpuHook.YSRE_NATIVE_GAMES
+                        ) {
+                            return@Hooker true
+                        }
+                        chain.proceed()
+                    })
+            }
+        }
+
+        ModuleLogger.xposed(
+            LogEntryLevel.INFO,
+            "FeatureUnlock",
+            "Feature unlock hooks installed (active=${unlockedFeatures.size})"
+        )
+    }
+
+    private fun installHostNativeProbeHook(classLoader: ClassLoader) {
+        runCatching {
+            val appClass = Class.forName("com.miui.securitycenter.Application", false, classLoader)
+            val onCreate = appClass.getDeclaredMethod("onCreate")
+            onCreate.isAccessible = true
+            hook(onCreate)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .setId("hgt-perftheme/native-feature-probe")
+                .intercept(XposedInterface.Hooker { chain ->
+                    val res = chain.proceed()
+                    val app = chain.thisObject as? Context
+                    if (app != null) {
+                        reportNativeFeaturesOnce(app)
+                        MacroBlacklistHook.installAsync(
+                            xposed = this,
+                            apkPath = app.applicationInfo?.sourceDir,
+                            classLoader = classLoader
+                        ) {
+                            isUnlocked(ExclusiveFeature.GAME_MACRO_BLACKLIST)
+                        }
+                    }
+                    res
+                })
+        }
+    }
+
+    private fun reportNativeFeaturesOnce(context: Context) {
+        if (nativeFeaturesReported) return
+        nativeFeaturesReported = true
+        val appCtx = context.applicationContext ?: context
+        Thread {
+            try {
+                probingNative.set(true)
+                val probed = try {
+                    DeviceFeatureProbe.probeAllStates(appCtx)
+                } finally {
+                    probingNative.set(false)
+                }
+                val bundle = android.os.Bundle().apply {
+                    for ((feature, state) in probed) {
+                        putInt(PreviewProvider.stateKey(feature), state.code)
+                    }
+                }
+                appCtx.contentResolver.call(
+                    PreviewProvider.CONTENT_URI,
+                    PreviewProvider.METHOD_REPORT_NATIVE_FEATURES,
+                    null,
+                    bundle
+                )
+            } catch (_: Throwable) {
+                // Provider may not be reachable when module app is stopped.
+            }
+        }.start()
+    }
+
     private fun reapplyTheming() {
         if (!themeEnabled) {
             FpsRecorder.reset(sessions.keys.firstOrNull()?.context)
+            sessions.keys.forEach { SidebarAppearance.clear(it) }
+            videoSessions.keys.forEach { SidebarAppearance.clear(it) }
             return
         }
-        sessions.keys.forEach { root -> applySidebarBackground(root) }
+        sessions.keys.forEach { root -> applySidebarBackground(root, SidebarTarget.GAME) }
+        videoSessions.keys.forEach { root -> applySidebarBackground(root, SidebarTarget.VIDEO) }
     }
 
     private fun reapplyBackgrounds() {
-        sessions.keys.forEach { root -> applySidebarBackground(root) }
+        sessions.keys.forEach { root -> applySidebarBackground(root, SidebarTarget.GAME) }
+        videoSessions.keys.forEach { root -> applySidebarBackground(root, SidebarTarget.VIDEO) }
     }
 
     private fun reapplyVisibleMetrics() {
@@ -272,44 +1163,43 @@ class ThemeEntry : XposedModule() {
                 val newChart = ChartMetric.parse(bundle.getString(ThemePrefs.KEY_CHART_METRIC))
                 val newLogLevel = LogOutputLevel.parse(bundle.getString(ThemePrefs.KEY_LOG_LEVEL))
                 ModuleLogger.outputLevel = newLogLevel
+                val syncedUnlocks = LinkedHashSet<ExclusiveFeature>()
+                for (feature in ExclusiveFeature.entries) {
+                    val fallback = feature in unlockedFeatures
+                    if (bundle.getBoolean(feature.prefKey, fallback)) {
+                        syncedUnlocks.add(feature)
+                    }
+                }
+                unlockedFeatures = syncedUnlocks
+                reportNativeFeaturesOnce(appCtx)
                 val newBgEnabled = bundle.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false)
                 val newBgOpacity = bundle.getFloat(
                     ThemePrefs.KEY_BACKGROUND_OPACITY,
                     ThemePrefs.DEFAULT_BACKGROUND_OPACITY
                 )
+                val newSyncMode = BackgroundSyncMode.parse(
+                    bundle.getString(ThemePrefs.KEY_BACKGROUND_SYNC_MODE)
+                )
+                val newVideoResume = bundle.getBoolean(ThemePrefs.KEY_VIDEO_RESUME_POSITION, false)
                 val newBgRev = bundle.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0)
-                val newPortraitSet = if (bundle.containsKey(ThemePrefs.KEY_PORTRAIT_SET)) {
-                    bundle.getBoolean(ThemePrefs.KEY_PORTRAIT_SET, false)
-                } else {
-                    livePortraitSet
+                val newSlots = HashMap<String, LiveBgSlot>(4)
+                var slotsChanged = false
+                for (slotKeys in allSlotKeys()) {
+                    val slot = readSlotFromBundle(bundle, slotKeys, newBgOpacity)
+                    newSlots[slotKeys.id] = slot
+                    if (liveSlots[slotKeys.id] != slot) {
+                        slotsChanged = true
+                    }
                 }
-                val newLandscapeSet = if (bundle.containsKey(ThemePrefs.KEY_LANDSCAPE_SET)) {
-                    bundle.getBoolean(ThemePrefs.KEY_LANDSCAPE_SET, false)
-                } else {
-                    liveLandscapeSet
-                }
-                val newPortraitType = BackgroundMediaType.parse(
-                    bundle.getString(ThemePrefs.KEY_PORTRAIT_TYPE)
-                )
-                val newLandscapeType = BackgroundMediaType.parse(
-                    bundle.getString(ThemePrefs.KEY_LANDSCAPE_TYPE)
-                )
-                val newPortraitVideoCrop = VideoCropRect.parse(
-                    bundle.getString(ThemePrefs.KEY_PORTRAIT_VIDEO_CROP)
-                )
-                val newLandscapeVideoCrop = VideoCropRect.parse(
-                    bundle.getString(ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP)
-                )
 
+                val newStyleConfig = readStyleConfigFromBundle(bundle)
+                val styleChanged = liveStyleConfig != newStyleConfig
                 val bgChanged = liveBackgroundEnabled != newBgEnabled ||
                     liveBackgroundOpacity != newBgOpacity ||
+                    liveBackgroundSyncMode != newSyncMode ||
+                    liveVideoResumePosition != newVideoResume ||
                     liveBackgroundRevision != newBgRev ||
-                    livePortraitSet != newPortraitSet ||
-                    liveLandscapeSet != newLandscapeSet ||
-                    livePortraitType != newPortraitType ||
-                    liveLandscapeType != newLandscapeType ||
-                    livePortraitVideoCrop != newPortraitVideoCrop ||
-                    liveLandscapeVideoCrop != newLandscapeVideoCrop
+                    slotsChanged
                 val configChanged = themeEnabled != newEnabled ||
                     visibleMetrics != newMetrics ||
                     detailedCoreUsage != newDetailed ||
@@ -321,13 +1211,11 @@ class ThemeEntry : XposedModule() {
                 chartMetric = newChart
                 liveBackgroundEnabled = newBgEnabled
                 liveBackgroundOpacity = newBgOpacity
+                liveBackgroundSyncMode = newSyncMode
+                liveVideoResumePosition = newVideoResume
                 liveBackgroundRevision = newBgRev
-                livePortraitSet = newPortraitSet
-                liveLandscapeSet = newLandscapeSet
-                livePortraitType = newPortraitType
-                liveLandscapeType = newLandscapeType
-                livePortraitVideoCrop = newPortraitVideoCrop
-                liveLandscapeVideoCrop = newLandscapeVideoCrop
+                liveStyleConfig = newStyleConfig
+                liveSlots.putAll(newSlots)
                 ChartRecorder.setActiveMode(appCtx, newChart)
 
                 mainHandler.post {
@@ -344,6 +1232,8 @@ class ThemeEntry : XposedModule() {
                         }
                         if (bgChanged || !newEnabled) {
                             reapplyBackgrounds()
+                        } else if (styleChanged) {
+                            reapplyStyles()
                         }
                     }
                 }
@@ -353,7 +1243,50 @@ class ThemeEntry : XposedModule() {
         }.start()
     }
 
-    private fun applySidebarBackground(root: ViewGroup) {
+    private fun pickSlideshowImageId(
+        slideKey: String,
+        gallery: List<String>,
+        order: SlideshowOrder,
+        advance: Boolean
+    ): String {
+        val state = slideStates.getOrPut(slideKey) { SlideState() }
+        val now = android.os.SystemClock.uptimeMillis()
+
+        val existing = state.currentId
+        if (existing != null && existing in gallery && (!advance || now - state.lastAdvanceMs < 400L)) {
+            return existing
+        }
+
+        val nextIdx = if (gallery.size == 1) {
+            0
+        } else {
+            val prevIdx = existing?.let { gallery.indexOf(it) }?.takeIf { it >= 0 } ?: state.index
+            when (order) {
+                SlideshowOrder.RANDOM -> {
+                    if (prevIdx < 0) {
+                        slideRandom.nextInt(gallery.size)
+                    } else {
+                        val pick = slideRandom.nextInt(gallery.size - 1)
+                        if (pick >= prevIdx) pick + 1 else pick
+                    }
+                }
+                SlideshowOrder.SEQUENTIAL -> {
+                    if (prevIdx < 0) 0 else (prevIdx + 1) % gallery.size
+                }
+            }
+        }
+        val chosen = gallery[nextIdx]
+        state.index = nextIdx
+        state.currentId = chosen
+        state.lastAdvanceMs = now
+        return chosen
+    }
+
+    private fun applySidebarBackground(
+        root: ViewGroup,
+        target: SidebarTarget = SidebarTarget.GAME,
+        advanceSlide: Boolean = false
+    ) {
         val prefs = currentPrefs()
         val bgEnabled = liveBackgroundEnabled
             ?: (prefs?.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false) == true)
@@ -361,67 +1294,57 @@ class ThemeEntry : XposedModule() {
         if (!backgroundEnabled) {
             backgroundGeneration[root] = (backgroundGeneration[root] ?: 0) + 1
             SidebarBackground.clear(root)
+            applyAppearanceForRoot(root, null, ThemePrefs.DEFAULT_BACKGROUND_OPACITY, isVideo = false)
             return
         }
 
         val orientation = root.resources.configuration.orientation
         val isLandscape = orientation == Configuration.ORIENTATION_LANDSCAPE
-        val slotSet = if (isLandscape) {
-            liveLandscapeSet ?: (prefs?.getBoolean(ThemePrefs.KEY_LANDSCAPE_SET, false) == true)
-        } else {
-            livePortraitSet ?: (prefs?.getBoolean(ThemePrefs.KEY_PORTRAIT_SET, false) == true)
+        val syncMode = liveBackgroundSyncMode ?: BackgroundSyncMode.parse(
+            prefs?.getString(ThemePrefs.KEY_BACKGROUND_SYNC_MODE, null)
+        )
+        val effectiveTarget = when (syncMode) {
+            BackgroundSyncMode.GAME_FOLLOWS_VIDEO ->
+                if (target == SidebarTarget.GAME) SidebarTarget.VIDEO else target
+            BackgroundSyncMode.VIDEO_FOLLOWS_GAME ->
+                if (target == SidebarTarget.VIDEO) SidebarTarget.GAME else target
+            BackgroundSyncMode.NONE -> target
         }
-        val mediaType = if (isLandscape) {
-            liveLandscapeType ?: BackgroundMediaType.parse(
-                prefs?.getString(ThemePrefs.KEY_LANDSCAPE_TYPE, null)
-            )
-        } else {
-            livePortraitType ?: BackgroundMediaType.parse(
-                prefs?.getString(ThemePrefs.KEY_PORTRAIT_TYPE, null)
-            )
-        }
-        val fileName = if (isLandscape) ThemePrefs.LANDSCAPE_FILE else ThemePrefs.PORTRAIT_FILE
-        val videoFileName = if (isLandscape) {
-            ThemePrefs.LANDSCAPE_VIDEO_FILE
-        } else {
-            ThemePrefs.PORTRAIT_VIDEO_FILE
-        }
-        val opacity = liveBackgroundOpacity ?: prefs?.getFloat(
+        val keys = slotKeysFor(effectiveTarget, isLandscape)
+        val fallbackOpacity = liveBackgroundOpacity ?: prefs?.getFloat(
             ThemePrefs.KEY_BACKGROUND_OPACITY,
             ThemePrefs.DEFAULT_BACKGROUND_OPACITY
         ) ?: ThemePrefs.DEFAULT_BACKGROUND_OPACITY
+        val slot = liveSlots[keys.id] ?: prefs?.let { readSlotFromPrefs(it, keys, fallbackOpacity) }
+        if (slot == null || slot.useDefault) {
+            backgroundGeneration[root] = (backgroundGeneration[root] ?: 0) + 1
+            SidebarBackground.clear(root)
+            applyAppearanceForRoot(root, null, ThemePrefs.DEFAULT_BACKGROUND_OPACITY, isVideo = false)
+            return
+        }
+
         val revision = if (liveBackgroundRevision >= 0) {
             liveBackgroundRevision
         } else {
             prefs?.getInt(ThemePrefs.KEY_BACKGROUND_REVISION, 0) ?: 0
         }
+        val cornerRadiusPx = 24f * root.resources.displayMetrics.density
 
-        if (!slotSet) {
-            backgroundGeneration[root] = (backgroundGeneration[root] ?: 0) + 1
-            SidebarBackground.clear(root)
-            return
-        }
-
-        if (mediaType == BackgroundMediaType.VIDEO) {
-            val cropRect = if (isLandscape) {
-                liveLandscapeVideoCrop ?: VideoCropRect.parse(
-                    prefs?.getString(ThemePrefs.KEY_LANDSCAPE_VIDEO_CROP, null)
-                )
-            } else {
-                livePortraitVideoCrop ?: VideoCropRect.parse(
-                    prefs?.getString(ThemePrefs.KEY_PORTRAIT_VIDEO_CROP, null)
-                )
-            }
-            val videoKey = "$videoFileName:$revision"
+        if (slot.videoEnabled && slot.videoSet) {
+            val videoKey = "${keys.videoFile}:$revision"
+            val positionSlotKey = "${target.key}_${if (isLandscape) "land" else "port"}"
+            val resumePlayback = liveVideoResumePosition
+                ?: (prefs?.getBoolean(ThemePrefs.KEY_VIDEO_RESUME_POSITION, false) == true)
             if (SidebarBackground.isPlayingVideoKey(root, videoKey)) {
-                SidebarBackground.updateOpacity(root, opacity, cropRect)
+                SidebarBackground.updateOpacity(root, slot.opacity, slot.videoCrop, resumePlayback)
+                applyAppearanceForRoot(root, activeBgSources[root]?.bitmap, slot.opacity, isVideo = true)
                 return
             }
             val generation = (backgroundGeneration[root] ?: 0) + 1
             backgroundGeneration[root] = generation
             Thread {
-                val poster = loadRemoteBitmap(fileName)
-                val videoPfd = openRemoteFileOrNull(videoFileName)
+                val poster = loadRemoteBitmap(keys.videoPosterFile) ?: loadRemoteBitmap(keys.legacyFile)
+                val videoPfd = openRemoteFileOrNull(keys.videoFile)
                 mainHandler.post {
                     if (backgroundGeneration[root] != generation || !root.isAttachedToWindow) {
                         runCatching { videoPfd?.close() }
@@ -431,20 +1354,33 @@ class ThemeEntry : XposedModule() {
                         ?: (currentPrefs()?.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false) == true)
                     val stillEnabled = themeEnabled && stillBgEnabled
                     if (stillEnabled && videoPfd != null) {
+                        val latestResume = liveVideoResumePosition
+                            ?: (currentPrefs()?.getBoolean(ThemePrefs.KEY_VIDEO_RESUME_POSITION, false) == true)
                         SidebarBackground.applyVideo(
                             root = root,
                             posterBitmap = poster,
                             videoPfd = videoPfd,
-                            opacity = opacity,
+                            opacity = slot.opacity,
                             videoKey = videoKey,
-                            cropRect = cropRect
+                            cropRect = slot.videoCrop,
+                            cornerRadiusPx = cornerRadiusPx,
+                            positionSlotKey = positionSlotKey,
+                            resumePlayback = latestResume
                         )
+                        val paletteSource = if (latestResume) {
+                            SidebarBackground.peekResumeFrame(root.context, positionSlotKey, videoKey) ?: poster
+                        } else {
+                            poster
+                        }
+                        applyAppearanceForRoot(root, paletteSource, slot.opacity, isVideo = true)
                     } else {
                         runCatching { videoPfd?.close() }
                         if (stillEnabled && poster != null) {
-                            SidebarBackground.apply(root, poster, opacity)
+                            SidebarBackground.apply(root, poster, slot.opacity, cornerRadiusPx)
+                            applyAppearanceForRoot(root, poster, slot.opacity, isVideo = false)
                         } else {
                             SidebarBackground.clear(root)
+                            applyAppearanceForRoot(root, null, ThemePrefs.DEFAULT_BACKGROUND_OPACITY, isVideo = false)
                         }
                     }
                 }
@@ -452,20 +1388,58 @@ class ThemeEntry : XposedModule() {
             return
         }
 
+        if (slot.gallery.isNotEmpty()) {
+            val slideKey = "${target.key}_${if (isLandscape) "land" else "port"}"
+            val chosenId = if (slot.slideshowEnabled) {
+                pickSlideshowImageId(slideKey, slot.gallery, slot.slideshowOrder, advance = advanceSlide)
+            } else {
+                slot.activeImage?.takeIf { it in slot.gallery } ?: slot.gallery.first()
+            }
+            val targetRemoteFile = ThemePrefs.galleryRemoteFile(isLandscape, chosenId, effectiveTarget)
+            val generation = (backgroundGeneration[root] ?: 0) + 1
+            backgroundGeneration[root] = generation
+            Thread {
+                val bitmap = loadRemoteBitmap(targetRemoteFile) ?: loadRemoteBitmap(keys.legacyFile)
+                mainHandler.post {
+                    if (backgroundGeneration[root] != generation) return@post
+                    val stillBgEnabled = liveBackgroundEnabled
+                        ?: (currentPrefs()?.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false) == true)
+                    val stillEnabled = themeEnabled && stillBgEnabled
+                    if (stillEnabled && bitmap != null) {
+                        SidebarBackground.apply(root, bitmap, slot.opacity, cornerRadiusPx)
+                        applyAppearanceForRoot(root, bitmap, slot.opacity, isVideo = false)
+                    } else {
+                        SidebarBackground.clear(root)
+                        applyAppearanceForRoot(root, null, ThemePrefs.DEFAULT_BACKGROUND_OPACITY, isVideo = false)
+                    }
+                }
+            }.start()
+            return
+        }
+
+        if (!slot.slotSet || slot.mediaType != BackgroundMediaType.IMAGE) {
+            backgroundGeneration[root] = (backgroundGeneration[root] ?: 0) + 1
+            SidebarBackground.clear(root)
+            applyAppearanceForRoot(root, null, ThemePrefs.DEFAULT_BACKGROUND_OPACITY, isVideo = false)
+            return
+        }
+
         val generation = (backgroundGeneration[root] ?: 0) + 1
         backgroundGeneration[root] = generation
 
         Thread {
-            val bitmap = loadRemoteBitmap(fileName)
+            val bitmap = loadRemoteBitmap(keys.legacyFile)
             mainHandler.post {
                 if (backgroundGeneration[root] != generation) return@post
                 val stillBgEnabled = liveBackgroundEnabled
                     ?: (currentPrefs()?.getBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, false) == true)
                 val stillEnabled = themeEnabled && stillBgEnabled
                 if (stillEnabled && bitmap != null) {
-                    SidebarBackground.apply(root, bitmap, opacity)
+                    SidebarBackground.apply(root, bitmap, slot.opacity, cornerRadiusPx)
+                    applyAppearanceForRoot(root, bitmap, slot.opacity, isVideo = false)
                 } else {
                     SidebarBackground.clear(root)
+                    applyAppearanceForRoot(root, null, ThemePrefs.DEFAULT_BACKGROUND_OPACITY, isVideo = false)
                 }
             }
         }.start()
@@ -886,7 +1860,7 @@ class ThemeEntry : XposedModule() {
         val existing = sessions[root]
         if (existing != null) {
             existing.updateMetricConfig(visibleMetrics, detailedCoreUsage, chartMetric)
-            applySidebarBackground(root)
+            applySidebarBackground(root, advanceSlide = true)
             syncConfigFromProvider(root.context)
             return
         }
@@ -903,7 +1877,7 @@ class ThemeEntry : XposedModule() {
             initialChartMetric = chartMetric,
             onAttachSync = {
                 syncConfigFromProvider(root.context)
-                applySidebarBackground(root)
+                applySidebarBackground(root, advanceSlide = true)
             }
         )
         sessions[root] = session
@@ -912,50 +1886,162 @@ class ThemeEntry : XposedModule() {
             session.onViewAttachedToWindow(root)
         }
         syncConfigFromProvider(root.context)
-        root.addOnLayoutChangeListener { v, l, t, r, b, _, _, _, _ ->
-            if (r - l > 0 && b - t > 0) {
-                schedulePreviewCapture(v as ViewGroup, 350L)
+        val outerContainer = SidebarBackground.captureTarget(root)
+        if (outerContainer !== root) {
+            val styleOnLayout = View.OnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
+                if (r - l > 0 && b - t > 0 && liveStyleConfig?.isActive == true) {
+                    SidebarAppearance.reapplyCached(root)
+                }
+            }
+            outerContainer.addOnLayoutChangeListener(styleOnLayout)
+            for (i in 0 until outerContainer.childCount) {
+                val sibling = outerContainer.getChildAt(i)
+                if (sibling !== root.parent && !SidebarBackground.isCustomBackgroundView(sibling)) {
+                    sibling.addOnLayoutChangeListener(styleOnLayout)
+                }
             }
         }
-        applySidebarBackground(root)
-        schedulePreviewCapture(root, 800L)
+        root.addOnLayoutChangeListener { v, l, t, r, b, _, _, _, _ ->
+            if (r - l > 0 && b - t > 0) {
+                val vg = v as ViewGroup
+                schedulePreviewCapture(vg, SidebarTarget.GAME, 350L)
+                if (liveStyleConfig?.isActive == true) {
+                    SidebarAppearance.reapplyCached(vg)
+                }
+            }
+        }
+        applySidebarBackground(root, SidebarTarget.GAME, advanceSlide = !root.isAttachedToWindow)
+        schedulePreviewCapture(root, SidebarTarget.GAME, 800L)
         root.postDelayed({
             if (root.isAttachedToWindow && root.width > 0 && root.height > 0) {
-                capturePreviewIfNeeded(root, force = true)
+                capturePreviewIfNeeded(root, SidebarTarget.GAME, force = true)
             }
         }, 2600L)
     }
 
-    private fun schedulePreviewCapture(root: ViewGroup, delayMs: Long) {
+    private fun installVideoToolboxBackgroundHook(loader: ClassLoader) {
+        try {
+            val detailClass = Class.forName(VIDEO_DETAIL_CLASS, false, loader)
+            val onFinishInflate = detailClass.getDeclaredMethod("onFinishInflate")
+            onFinishInflate.isAccessible = true
+            hook(onFinishInflate)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .setId("hgt-perftheme/vtb-bg-inflate")
+                .intercept(XposedInterface.Hooker { chain ->
+                    val result = chain.proceed()
+                    val detailView = chain.thisObject as? View
+                    if (detailView != null) {
+                        ModuleLogger.bindXposedContext(detailView.context)
+                        mainHandler.post { ensureVideoToolboxSession(detailView) }
+                    }
+                    result
+                })
+            ModuleLogger.xposed(
+                LogEntryLevel.INFO,
+                "ThemeEntry",
+                "Video Toolbox background hook installed on DetailSettingsLayout.onFinishInflate"
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "Video Toolbox background hook unavailable", t)
+        }
+    }
+
+    private fun resolveVideoToolboxRoot(detailView: View): ViewGroup? {
+        // videobox_main_layout is FrameLayout(id/root) -> FrameLayout(id/main_content) ->
+        // [ListView(lv_main_container), DetailSettingsLayout, SettingsDescLayout].
+        // VideoBoxViewAdapter applies MIUI hardware blur + #D1252525 blend colors + 24dp
+        // clipToOutline directly on id/main_content (detailView.parent), so our background
+        // child view must sit at index 0 inside id/main_content (above its blur/blend layer
+        // and behind the transparent ListView / DetailSettingsLayout).
+        return detailView.parent as? ViewGroup
+    }
+
+    private fun ensureVideoToolboxSession(detailView: View) {
+        val root = resolveVideoToolboxRoot(detailView) ?: return
+        if (videoSessions[root] == true) {
+            applySidebarBackground(root, SidebarTarget.VIDEO, advanceSlide = true)
+            syncConfigFromProvider(root.context)
+            return
+        }
+        videoSessions[root] = true
+        root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                val vg = v as? ViewGroup ?: return
+                syncConfigFromProvider(vg.context)
+                applySidebarBackground(vg, SidebarTarget.VIDEO, advanceSlide = true)
+                schedulePreviewCapture(vg, SidebarTarget.VIDEO, 700L)
+            }
+
+            override fun onViewDetachedFromWindow(v: View) {
+                val vg = v as? ViewGroup ?: return
+                SidebarBackground.releaseVideo(vg)
+                SidebarAppearance.onDetached(vg)
+            }
+        })
+        root.addOnLayoutChangeListener { v, l, t, r, b, _, _, _, _ ->
+            if (r - l > 0 && b - t > 0) {
+                val vg = v as ViewGroup
+                schedulePreviewCapture(vg, SidebarTarget.VIDEO, 350L)
+                if (liveStyleConfig?.isActive == true) {
+                    SidebarAppearance.reapplyCached(vg)
+                }
+            }
+        }
+        syncConfigFromProvider(root.context)
+        applySidebarBackground(root, SidebarTarget.VIDEO, advanceSlide = !root.isAttachedToWindow)
+        schedulePreviewCapture(root, SidebarTarget.VIDEO, 800L)
+        root.postDelayed({
+            if (root.isAttachedToWindow && root.width > 0 && root.height > 0) {
+                capturePreviewIfNeeded(root, SidebarTarget.VIDEO, force = true)
+            }
+        }, 2000L)
+    }
+
+    private fun schedulePreviewCapture(
+        root: ViewGroup,
+        target: SidebarTarget = SidebarTarget.GAME,
+        delayMs: Long = 350L
+    ) {
         root.postDelayed({
             if (root.width > 0 && root.height > 0) {
-                capturePreviewIfNeeded(root)
+                capturePreviewIfNeeded(root, target)
             }
         }, delayMs)
     }
 
-    private fun capturePreviewIfNeeded(root: ViewGroup, force: Boolean = false) {
-        val orientation = if (
+    private fun capturePreviewIfNeeded(
+        root: ViewGroup,
+        target: SidebarTarget = SidebarTarget.GAME,
+        force: Boolean = false
+    ) {
+        val captureView = SidebarBackground.captureTarget(root)
+        if (captureView.width <= 0 || captureView.height <= 0) return
+        if (target == SidebarTarget.GAME) {
+            val mainContainer = root.parent as? View
+            if (mainContainer != null && mainContainer.visibility != View.VISIBLE) return
+        }
+        val orientBase = if (
             root.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         ) "landscape" else "portrait"
+        val orientation = if (target == SidebarTarget.VIDEO) "video_$orientBase" else orientBase
         val density = root.resources.displayMetrics.density
-        val key = "$orientation-${root.width}x${root.height}-$density"
+        val key = "$orientation-${captureView.width}x${captureView.height}-$density"
         if (!force && previewCaptureKeys[root] == key) return
 
-        val scale = minOf(1f, 2400f / maxOf(root.width, root.height))
-        val currentBackground = root.background
-        val defaultBackground = if (SidebarBackground.hasTrackedBackground(root)) {
+        val scale = minOf(1f, 2400f / maxOf(captureView.width, captureView.height))
+        val currentBackground = captureView.background
+        val defaultBackground = if (captureView === root && SidebarBackground.hasTrackedBackground(root)) {
             SidebarBackground.originalBackground(root)
         } else {
             currentBackground
         }
-        val uiBitmap = renderSidebarPreview(root, ColorDrawable(Color.TRANSPARENT), scale)
-        val defaultBitmap = renderSidebarPreview(root, defaultBackground, scale)
+        val uiBitmap = renderSidebarPreview(root, captureView, ColorDrawable(Color.TRANSPARENT), scale)
+        val defaultBitmap = renderSidebarPreview(root, captureView, defaultBackground, scale)
         if (uiBitmap == null && defaultBitmap == null) return
         previewCaptureKeys[root] = key
 
-        val uiUri = previewUri(root, orientation, suffix = "")
-        val defaultUri = previewUri(root, orientation, suffix = "_default")
+        val uiUri = previewUri(captureView, orientation, suffix = "")
+        val defaultUri = previewUri(captureView, orientation, suffix = "_default")
         val resolver = root.context.contentResolver
         Thread {
             try {
@@ -980,26 +2066,34 @@ class ThemeEntry : XposedModule() {
 
     private fun renderSidebarPreview(
         root: ViewGroup,
+        captureView: ViewGroup,
         background: Drawable?,
         scale: Float
     ): Bitmap? {
-        val originalBackground = root.background
-        SidebarBackground.setVideoVisibleForCapture(root, false)
+        val originalCaptureBg = captureView.background
+        val originalRootBg = if (captureView !== root) root.background else null
+        SidebarBackground.setBackgroundVisibleForCapture(root, false)
         return try {
-            val width = (root.width * scale).toInt().coerceAtLeast(1)
-            val height = (root.height * scale).toInt().coerceAtLeast(1)
+            val width = (captureView.width * scale).toInt().coerceAtLeast(1)
+            val height = (captureView.height * scale).toInt().coerceAtLeast(1)
             val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bitmap)
             canvas.scale(scale, scale)
-            root.background = background
-            root.draw(canvas)
+            captureView.background = background
+            if (captureView !== root) {
+                root.background = ColorDrawable(Color.TRANSPARENT)
+            }
+            captureView.draw(canvas)
             bitmap
         } catch (t: Throwable) {
             Log.w(TAG, "sidebar preview capture failed", t)
             null
         } finally {
-            root.background = originalBackground
-            SidebarBackground.setVideoVisibleForCapture(root, true)
+            captureView.background = originalCaptureBg
+            if (captureView !== root) {
+                root.background = originalRootBg
+            }
+            SidebarBackground.setBackgroundVisibleForCapture(root, true)
         }
     }
 
@@ -1018,8 +2112,10 @@ class ThemeEntry : XposedModule() {
     companion object {
         const val TAG = "HGT-PerfTheme"
         const val TARGET_PACKAGE = "com.miui.securitycenter"
+        const val JOYOSE_PACKAGE = "com.xiaomi.joyose"
         const val DOCK_TYPE_GAME = 1
         const val CONTENT_CLASS = "com.miui.gamebooster.windowmanager.newbox.GameToolboxMainView"
+        const val VIDEO_DETAIL_CLASS = "com.miui.gamebooster.videobox.view.DetailSettingsLayout"
         const val PERFORMANCE_PANEL_CLASS =
             "com.miui.gamebooster.windowmanager.newbox.newpanel.PerformancePanelViewNew"
         val GAME_PACKAGE = Regex("[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+")

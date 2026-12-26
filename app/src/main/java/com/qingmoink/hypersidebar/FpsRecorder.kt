@@ -33,6 +33,8 @@ internal object FpsRecorder {
     private const val PREFS_NAME = "hgt_perftheme_history"
     private const val HISTORY_KEY = "fps_1min"
     private const val FPS_WINDOW_MS = 60_000L
+    private const val FPS_ANCHOR_GRACE_MS = 5_000L
+    private const val FPS_MAX_POINTS = 120
     private const val SERVICE_CLASS = "com.miui.gamebooster.gbservices.FrameRateDataService"
     private const val SERVICE_DESCRIPTOR = "com.miui.gameturbo.active.IFrameRateDataService"
     private const val CALLBACK_DESCRIPTOR = "com.miui.gameturbo.active.IFrameRateDataCallback"
@@ -508,11 +510,11 @@ internal object FpsRecorder {
             val fps = part.substring(sep + 1).toFloatOrNull() ?: continue
             if (fps !in 0f..240f) continue
             val newAt = at + deltaMs
-            if (now - newAt in 0..FPS_WINDOW_MS) {
+            if (now - newAt in 0..(FPS_WINDOW_MS + FPS_ANCHOR_GRACE_MS)) {
                 shifted.add(Point(fps, newAt))
             }
         }
-        val trimmed = shifted.takeLast(60)
+        val trimmed = trimPoints(shifted, now)
         if (trimmed.isEmpty()) {
             store.edit().remove(HISTORY_KEY).apply()
         } else {
@@ -556,7 +558,7 @@ internal object FpsRecorder {
         val points = readPoints(store, now).toMutableList()
         if (points.isNotEmpty() && now - points.last().at < 450L) return
         points.add(Point(fps, now))
-        val trimmed = points.filter { now - it.at in 0..FPS_WINDOW_MS }.takeLast(60)
+        val trimmed = trimPoints(points, now)
         if (trimmed.isEmpty()) return
         val encoded = trimmed.joinToString(";") { "${it.at}:${it.fps}" }
         store.edit().putString(HISTORY_KEY, encoded).apply()
@@ -571,9 +573,26 @@ internal object FpsRecorder {
             val at = part.substring(0, sep).toLongOrNull() ?: continue
             val fps = part.substring(sep + 1).toFloatOrNull() ?: continue
             if (fps !in 0f..240f) continue
-            if (now - at in 0..FPS_WINDOW_MS) result.add(Point(fps, at))
+            if (now - at in 0..(FPS_WINDOW_MS + FPS_ANCHOR_GRACE_MS)) result.add(Point(fps, at))
         }
-        return result
+        return trimPoints(result, now)
+    }
+
+    private fun trimPoints(points: List<Point>, now: Long): List<Point> {
+        val deque = ArrayDeque<Point>(points.size)
+        for (pt in points) {
+            if (now - pt.at in 0..(FPS_WINDOW_MS + FPS_ANCHOR_GRACE_MS)) {
+                deque.addLast(pt)
+            }
+        }
+        while (deque.size > FPS_MAX_POINTS) deque.removeFirst()
+        while (deque.size >= 2 && now - deque[1].at > FPS_WINDOW_MS) {
+            deque.removeFirst()
+        }
+        while (deque.isNotEmpty() && now - deque.first().at > FPS_WINDOW_MS + FPS_ANCHOR_GRACE_MS) {
+            deque.removeFirst()
+        }
+        return deque.toList()
     }
 
     private fun readCurrentFps(view: View): Float? {

@@ -5,9 +5,16 @@
     <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur" />
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
 
     <queries>
         <package android:name="com.miui.securitycenter" />
+        <package android:name="com.xiaomi.macro" />
+        <package android:name="com.xiaomi.joyose" />
     </queries>
 
     <application
@@ -28,6 +35,10 @@
         </activity>
         <activity
             android:name=".ui.CropActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+        <activity
+            android:name=".ui.GalleryPickerActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Material.NoActionBar" />
         <provider

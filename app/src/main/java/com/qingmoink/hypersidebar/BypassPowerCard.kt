@@ -762,6 +762,30 @@ internal class BypassPowerCardView(
         capsule.setPerformanceMode(performance)
     }
 
+    fun applyAppearance(palette: SidebarPalette?, typeface: Typeface?) {
+        val titleTf = typeface?.let { Typeface.create(it, Typeface.BOLD) }
+            ?: Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        val subTf = typeface ?: Typeface.DEFAULT
+        titleView.typeface = titleTf
+        subtitleView.typeface = subTf
+        if (palette != null) {
+            titleView.setTextColor(palette.primaryText)
+            subtitleView.setTextColor(palette.secondaryText)
+            val shadowR = if (palette.needsContrastShadow) 3.5f else 0f
+            val shadowC = if (palette.needsContrastShadow) palette.shadowColor else Color.TRANSPARENT
+            titleView.setShadowLayer(shadowR, 0f, 1f, shadowC)
+            subtitleView.setShadowLayer(shadowR, 0f, 1f, shadowC)
+            plugIcon.setTintColor(if (enabledState) palette.iconActive else palette.iconNormal)
+        } else {
+            titleView.setTextColor(Color.WHITE)
+            subtitleView.setTextColor(Color.argb(145, 255, 255, 255))
+            titleView.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+            subtitleView.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+            plugIcon.setTintColor(Color.WHITE)
+        }
+        capsule.applyAppearance(palette, typeface)
+    }
+
     private fun createFallbackCardBackground(): Drawable {
         return GradientDrawable().apply {
             cornerRadius = dp(14).toFloat()
@@ -834,6 +858,12 @@ internal class BypassPlugIconView(context: Context) : View(context) {
     }
     private val rect = RectF()
     private val bodyPath = Path()
+
+    fun setTintColor(color: Int) {
+        if (fillPaint.color == color) return
+        fillPaint.color = color
+        invalidate()
+    }
 
     override fun onDraw(canvas: Canvas) {
         val w = width.toFloat()
@@ -911,6 +941,7 @@ internal class BypassCapsuleSwitch(
 
     private var checked: Boolean = false
     private var performancePalette: Boolean = true
+    private var customTypeface: Typeface? = null
     private var fraction: Float = 0f // 0f = 关闭 (left), 1f = 开启 (right)
     private var animator: ValueAnimator? = null
 
@@ -969,6 +1000,19 @@ internal class BypassCapsuleSwitch(
     fun setPerformanceMode(performance: Boolean) {
         if (performancePalette == performance) return
         performancePalette = performance
+        invalidate()
+    }
+
+    fun applyAppearance(palette: SidebarPalette?, typeface: Typeface?) {
+        customTypeface = typeface
+        if (palette != null && palette.isLightBackground) {
+            trackPaint.color = Color.argb(115, 20, 24, 32)
+            strokePaint.color = Color.argb(46, 0, 0, 0)
+        } else {
+            trackPaint.color = Color.argb(96, 0, 0, 0)
+            strokePaint.color = Color.argb(26, 255, 255, 255)
+        }
+        updateLabelStyles()
         invalidate()
     }
 
@@ -1034,16 +1078,18 @@ internal class BypassCapsuleSwitch(
     private fun updateLabelStyles() {
         val activeColor = Color.WHITE
         val inactiveColor = Color.argb(155, 255, 255, 255)
+        val boldTf = customTypeface?.let { Typeface.create(it, Typeface.BOLD) } ?: Typeface.DEFAULT_BOLD
+        val normTf = customTypeface ?: Typeface.DEFAULT
         if (checked) {
             onLabel.setTextColor(activeColor)
-            onLabel.typeface = Typeface.DEFAULT_BOLD
+            onLabel.typeface = boldTf
             offLabel.setTextColor(inactiveColor)
-            offLabel.typeface = Typeface.DEFAULT
+            offLabel.typeface = normTf
         } else {
             offLabel.setTextColor(activeColor)
-            offLabel.typeface = Typeface.DEFAULT_BOLD
+            offLabel.typeface = boldTf
             onLabel.setTextColor(inactiveColor)
-            onLabel.typeface = Typeface.DEFAULT
+            onLabel.typeface = normTf
         }
     }
 
