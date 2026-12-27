@@ -227,6 +227,7 @@ internal enum class ExclusiveFeature(
     GAME_AUDIO_WHITELIST(ThemePrefs.KEY_UNLOCK_GAME_AUDIO_WHITELIST, FeatureCategory.GAME_TOOLBOX),
     GAME_UPQ(ThemePrefs.KEY_UNLOCK_GAME_UPQ, FeatureCategory.GAME_TOOLBOX),
     GAME_VRS(ThemePrefs.KEY_UNLOCK_GAME_VRS, FeatureCategory.GAME_TOOLBOX),
+    GAME_GPU_FRC(ThemePrefs.KEY_UNLOCK_GAME_GPU_FRC, FeatureCategory.GAME_TOOLBOX),
     GAME_GYRO_BOOST(ThemePrefs.KEY_UNLOCK_GAME_GYRO_BOOST, FeatureCategory.GAME_TOOLBOX),
     GAME_HDR(ThemePrefs.KEY_UNLOCK_GAME_HDR, FeatureCategory.GAME_TOOLBOX),
     GAME_WILD_BOOST(ThemePrefs.KEY_UNLOCK_GAME_WILD_BOOST, FeatureCategory.GAME_TOOLBOX),
@@ -358,6 +359,7 @@ internal object ThemePrefs {
     const val KEY_UNLOCK_GAME_AUDIO_WHITELIST = "unlock_game_audio_whitelist"
     const val KEY_UNLOCK_GAME_UPQ = "unlock_game_upq"
     const val KEY_UNLOCK_GAME_VRS = "unlock_game_vrs"
+    const val KEY_UNLOCK_GAME_GPU_FRC = "unlock_game_gpu_frc"
     const val KEY_UNLOCK_GAME_GYRO_BOOST = "unlock_game_gyro_boost"
     const val KEY_UNLOCK_GAME_HDR = "unlock_game_hdr"
     const val KEY_UNLOCK_GAME_WILD_BOOST = "unlock_game_wild_boost"
@@ -411,6 +413,13 @@ internal object ThemePrefs {
     const val PROP_GAME_HDR_MTK = "ro.vendor.pq.disp_game_HDR_support"
     const val PROP_GAME_DYNAMIC_PERFORMANCE = "persist.sys.smartop.support_dynamic_performance"
     const val PROP_GAME_SUPPORT_YSRE = "persist.sys.smartop.support_ysre"
+    const val PROP_GAME_GPP_FRC_SUPPORT = "ro.vendor.gpp.frc.support"
+    const val PROP_GAME_GPP_CREATE_EXT = "vendor.gpp.create_frc_extension"
+    const val PROP_GAME_GPP_FRC_ENABLE = "vendor.gpp.frc.enable"
+    const val PROP_GAME_GPP_SUN_INTERP = "vendor.gpp.frc.interp.factor"
+    const val PROP_GAME_GPP_SUN_UPSCALE = "vendor.gpp.frc.upscale.ratio"
+    const val PROP_GAME_GPP_GFRC_INTERP = "vendor.gpp.gfrc.interp.rate"
+    const val PROP_GAME_GPP_GFRC_UPSCALE = "vendor.gpp.gfrc.upscale.ratio"
     const val PROP_GAME_AUDIO_EFFECT = "ro.vendor.audio.game.effect"
     const val PROP_GAME_AUDIO_FPSOP_SWITCH = "persist.vendor.audio.fpsop.game.effect.switch"
     const val PROP_GAME_AUDIO_FPSOP_SPEAKER = "persist.vendor.audio.fpsop.game.effect.speaker"
@@ -589,6 +598,35 @@ internal object DeviceFeatureProbe {
                             FeatureSupportState.NATIVE_SUPPORTED
                         else -> FeatureSupportState.UNLOCKABLE
                     }
+                }
+            }
+            ExclusiveFeature.GAME_GPU_FRC -> {
+                if (hasIndependentDisplayChip()) {
+                    return FeatureSupportState.SUPERSEDED_BY_DUAL_DPU
+                }
+                if (sysPropBool(ThemePrefs.PROP_GAME_GPP_FRC_SUPPORT)) {
+                    return FeatureSupportState.NATIVE_SUPPORTED
+                }
+                if (!isPackageInstalled(context, ThemePrefs.PKG_XIAOMI_JOYOSE)) {
+                    return FeatureSupportState.HARDWARE_UNSUPPORTED
+                }
+                val platform = sysProp("ro.board.platform")?.lowercase().orEmpty()
+                val gfrcPlatform = platform in setOf("sun", "canoe", "art")
+                val hasGppStack = runCatching {
+                    File("/system_ext/etc/init/gppservice.rc").exists() &&
+                        (File("/system_ext/lib64/libgppvppgfrcplussession.so").exists() ||
+                            File("/system_ext/lib/libgppvppgfrcplussession.so").exists())
+                }.getOrDefault(false)
+                if (!gfrcPlatform || !hasGppStack) {
+                    return FeatureSupportState.HARDWARE_UNSUPPORTED
+                }
+                val extProp = sysProp(ThemePrefs.PROP_GAME_GPP_CREATE_EXT)
+                // Inside SecurityCenter (system_app), vendor.gpp.create_frc_extension is readable;
+                // if explicitly absent/0 there, the Adreno driver did not create the GPP FRC extension.
+                if (canQueryVendorBinderServices() && extProp != "1") {
+                    FeatureSupportState.HARDWARE_UNSUPPORTED
+                } else {
+                    FeatureSupportState.UNLOCKABLE
                 }
             }
             ExclusiveFeature.GAME_GYRO_BOOST -> {

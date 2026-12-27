@@ -24,6 +24,7 @@ internal object GameAudioWhitelistHook {
     private const val TARGET_CLASS = "com.android.server.audio.AudioGameEffect"
     private const val UNIVERSAL_GAME_PARAM = "0-100-2-0"
     private const val GAME_CACHE_TTL_MS = 30_000L
+    private const val GAME_NEGATIVE_CACHE_TTL_MS = 2_000L
 
     private val NON_GAME_PREFIXES = arrayOf(
         "android",
@@ -81,6 +82,11 @@ internal object GameAudioWhitelistHook {
 
         if (!resolveFields(targetClass)) {
             Log.w(TAG, "AudioGameEffect fields missing; skipping system hook")
+            ModuleLogger.xposed(
+                LogEntryLevel.WARN,
+                "AudioWhitelist",
+                "AudioGameEffect fields missing on this ROM; system hook skipped"
+            )
             return
         }
 
@@ -137,9 +143,15 @@ internal object GameAudioWhitelistHook {
 
                     val ctx = runCatching { fContext?.get(instance) as? Context }.getOrNull()
                         ?: return@Hooker false
+                    ModuleLogger.bindXposedContext(ctx)
                     if (isGamePackage(ctx, pkg)) {
                         if (injectPackage(instance, pkg)) {
-                            Log.i(TAG, "Admitted non-whitelisted game for AudioGameEffect: $pkg")
+                            ModuleLogger.xposed(
+                                LogEntryLevel.INFO,
+                                "AudioWhitelist",
+                                "Admitted non-whitelisted game for AudioGameEffect: $pkg",
+                                context = ctx
+                            )
                             return@Hooker true
                         }
                     }
@@ -159,10 +171,13 @@ internal object GameAudioWhitelistHook {
                     val instance = chain.thisObject
                     if (instance != null) {
                         runCatching {
+                            val ctx = fContext?.get(instance) as? Context
+                            if (ctx != null) ModuleLogger.bindXposedContext(ctx)
                             prepareInstance(instance, forceReset = false)
                             val unlockActive = enabledProvider?.invoke() == true
                             if (unlockActive) {
-                                maybeAdmitCurrentForeground(instance, startEffect = false)
+                                val effectOn = (fIsEffectOn?.get(instance) as? Boolean) == true
+                                maybeAdmitCurrentForeground(instance, startEffect = !effectOn)
                             }
                         }
                     }
@@ -170,7 +185,11 @@ internal object GameAudioWhitelistHook {
                 })
         }.onFailure { Log.w(TAG, "Failed to hook isAudioGameEffectSupported", it) }
 
-        Log.i(TAG, "AudioGameEffect whitelist bypass hooks installed in system_server")
+        ModuleLogger.xposed(
+            LogEntryLevel.INFO,
+            "AudioWhitelist",
+            "AudioGameEffect whitelist bypass hooks installed in system_server"
+        )
     }
 
     fun onUnlockStateChanged(enabled: Boolean) {
@@ -374,10 +393,12 @@ internal object GameAudioWhitelistHook {
             return true
         }
 
-        // Fast-path 2: Cached decision within TTL.
+        // Fast-path 2: Cached decision within TTL (short TTL for negative decisions so games
+        // launched slightly before Game Turbo sets gb_boosting=1 are admitted promptly).
         val now = System.currentTimeMillis()
         gameDecisionCache[pkg]?.let { (cached, ts) ->
-            if (now - ts < GAME_CACHE_TTL_MS) return cached
+            val ttl = if (cached) GAME_CACHE_TTL_MS else GAME_NEGATIVE_CACHE_TTL_MS
+            if (now - ts < ttl) return cached
         }
 
         // Check 3: Recorded in Game Turbo's cross-process performance table.

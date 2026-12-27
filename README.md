@@ -35,7 +35,7 @@
   - 支持导入本地 `.ttf` / `.otf` 字体文件并实时预览。
 - **专属功能解锁（游戏工具箱 & 视频工具箱）**：
   - 内置硬件/原生状态自动探测，原生支持项与硬件不支持项自动标识置灰；
-  - 游戏工具箱支持解锁准星辅助、移除自动连招黑名单、解锁游戏沉浸声白名单（需勾选系统框架作用域）、UPQ 极清渲染 / VRS 可变速率着色（需勾选 Joyose 作用域）、体感陀螺仪增强、画面风格与游戏 HDR、狂暴引擎、动态性能调度、息屏挂机、自动亮度优化、Wi-Fi 低延迟与关闭副卡；
+  - 游戏工具箱支持解锁准星辅助、移除自动连招黑名单、解锁游戏沉浸声白名单（需勾选系统框架作用域）、UPQ 极清渲染 / VRS 可变速率着色 / 骁龙 GPU AI 插帧 (GFRC)（需勾选 Joyose 作用域）、体感陀螺仪增强、画面风格与游戏 HDR、狂暴引擎、动态性能调度、息屏挂机、自动亮度优化、Wi-Fi 低延迟与关闭副卡；
   - 视频工具箱与音效增强支持解锁息屏听剧、影像风格与完整影像风格、影院模式、双芯视效、动态画面补偿（MEMC）、AI 超分、AI 画质增强、杜比视界、杜比全景声、小米沉浸声、头部追踪及白名单、3D 环绕音与人声增强。
 - **Miuix 界面与外观定制**：
   - 首页实时状态卡和设备信息；
@@ -49,7 +49,7 @@
 
 - Android 12+（API 31+；顶栏/底栏实时模糊需 Android 13+）
 - LSPosed，libxposed API 102
-- 作用域：`com.miui.securitycenter`（必选）；按需可选 `系统框架 (android)`（游戏沉浸声白名单）与 `Joyose (com.xiaomi.joyose)`（UPQ / VRS）
+- 作用域：`com.miui.securitycenter`（必选）；按需可选 `系统框架 (android)`（游戏沉浸声白名单）与 `Joyose (com.xiaomi.joyose)`（UPQ / VRS / 骁龙 GPU AI 插帧）
 - 支持 `GameToolboxMainView.setRootView(...)` 的新版 HyperOS 游戏工具箱
 - root 权限仅用于 App 内的“重启作用域”功能，模块本身不需要 root
 
@@ -84,7 +84,7 @@
 ## 兼容性与已知限制
 
 - 仅面向带有 `GameToolboxMainView.setRootView` 的现代 HyperOS 游戏工具箱；不同手机管家版本布局或资源 ID 可能变化。
-- GPU 利用率依赖设备内核和 sysfs / 原厂回调；部分设备可能只能显示 0% 或“无数据”。
+- GPU 利用率优先读取原厂回调、sysfs/devfreq 与 `miui.whetstone.mcd`；在天玑等 SELinux 拦截 `/sys/kernel/ged` 与 `/proc/gpufreqv2` 的机型上，若已授予 App root 权限，会在侧边栏打开期间按需通过轻量化 root 会话读取（关闭侧边栏 6 秒后自动退出，零后台常驻）。
 - 风扇转速优先读取 `miui.util.IMiCharge` 及多路径 sysfs，在部分内置风扇机型（如 REDMI K90 Ultra）`real_speed` 节点返回无效占位值时按需回退至系统光学测速传感器 `xiaomi.sensor.back_sync`（侧边栏关闭自动注销）；无风扇机型或关闭时显示“无数据”。
 - 充电功率与直驱供电依赖设备电池与 `IMiCharge` 接口支持；未充电时充电功率显示“无数据”。
 - 自定义背景抓图需要先打开游戏工具箱；未抓取到对应方向时使用 App 内默认比例。

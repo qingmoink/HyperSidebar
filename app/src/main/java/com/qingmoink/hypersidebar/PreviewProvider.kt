@@ -51,6 +51,14 @@ class PreviewProvider : ContentProvider() {
             }
             return Bundle.EMPTY
         }
+        if (method == METHOD_READ_GPU_ROOT) {
+            return RootGpuReader.readGpuBundle()
+        }
+        if (method == METHOD_SET_GPU_FRC_ROOT) {
+            val enable = extras?.getBoolean(EXTRA_FRC_ENABLE, false) ?: false
+            val platform = extras?.getString(EXTRA_FRC_PLATFORM).orEmpty()
+            return RootGpuReader.applyGpuFrcProperties(enable, platform)
+        }
         if (method == METHOD_REPORT_NATIVE_FEATURES) {
             if (extras != null) {
                 val editor = ctx.getSharedPreferences(NATIVE_FEATURES_PREFS, Context.MODE_PRIVATE).edit()
@@ -374,11 +382,15 @@ class PreviewProvider : ContentProvider() {
     private fun isTrustedCaller(): Boolean {
         val ctx = context ?: return false
         val caller = Binder.getCallingUid()
-        if (caller == ctx.applicationInfo.uid) return true
-        val securityUid = runCatching {
-            ctx.packageManager.getPackageUid("com.miui.securitycenter", 0)
-        }.getOrNull()
-        return securityUid != null && caller == securityUid
+        if (caller == ctx.applicationInfo.uid || caller == android.os.Process.SYSTEM_UID) {
+            return true
+        }
+        val pm = ctx.packageManager
+        for (pkg in arrayOf("com.miui.securitycenter", "com.xiaomi.joyose")) {
+            val uid = runCatching { pm.getPackageUid(pkg, 0) }.getOrNull()
+            if (uid != null && caller == uid) return true
+        }
+        return false
     }
 
     companion object {
@@ -390,7 +402,18 @@ class PreviewProvider : ContentProvider() {
         const val METHOD_GET_CONFIG = "get_config"
         const val METHOD_APPEND_XPOSED_LOGS = "append_xposed_logs"
         const val METHOD_REPORT_NATIVE_FEATURES = "report_native_features"
+        const val METHOD_READ_GPU_ROOT = "read_gpu_root"
+        const val METHOD_SET_GPU_FRC_ROOT = "set_gpu_frc_root"
         const val EXTRA_LOG_LINES = "log_lines"
+        const val EXTRA_GPU_OK = "gpu_ok"
+        const val EXTRA_GPU_PERCENT = "gpu_percent"
+        const val EXTRA_GPU_SOURCE = "gpu_source"
+        const val EXTRA_GPU_DIAG = "gpu_diag"
+        const val EXTRA_GPU_PERMANENT_FAIL = "gpu_perm_fail"
+        const val EXTRA_FRC_ENABLE = "frc_enable"
+        const val EXTRA_FRC_PLATFORM = "frc_platform"
+        const val EXTRA_FRC_OK = "frc_ok"
+        const val EXTRA_FRC_DIAG = "frc_diag"
         const val KEY_SYNCED = "_synced"
         const val CAPTURE_DIR = "captured"
         val CONTENT_URI: Uri = Uri.parse("content://$AUTHORITY")

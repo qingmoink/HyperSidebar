@@ -1350,7 +1350,7 @@ internal class PanelTheme(
                 null
             }
             val driver = if (needGpu && (native == null || native <= 0.0)) {
-                Telemetry.readGpuSample()
+                Telemetry.readGpuSample(context)
             } else {
                 null
             }

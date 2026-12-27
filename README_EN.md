@@ -35,7 +35,7 @@ An LSPosed module that adds customization features to the **HyperOS game sidebar
   - supports importing `.ttf` / `.otf` custom fonts with live in-app preview.
 - **Exclusive feature unlocks (Game Toolbox & Video Toolbox)**:
   - automatically probes native support and hardware capabilities so native or unsupported toggles are clearly indicated;
-  - Game Toolbox: Gunsight, Auto-Combo blacklist removal, Game Immersive Audio whitelist (requires System Framework scope), UPQ / VRS (requires Joyose scope), Gyro Boost, Display Style / Game HDR, Wild Boost, Dynamic Performance, Screen-off Hangup, Auto Brightness Optimization, Wi-Fi Low Latency, and Disable Secondary SIM;
+  - Game Toolbox: Gunsight, Auto-Combo blacklist removal, Game Immersive Audio whitelist (requires System Framework scope), UPQ / VRS / Snapdragon GPU AI FRC (GFRC) (requires Joyose scope), Gyro Boost, Display Style / Game HDR, Wild Boost, Dynamic Performance, Screen-off Hangup, Auto Brightness Optimization, Wi-Fi Low Latency, and Disable Secondary SIM;
   - Video Toolbox & Audio: Screen-off Playback, Display Style & Full Display Style, Theatre Mode, Dual-Core Visual, MEMC, AI Super-Resolution, AI Picture Enhancement, Dolby Vision, Dolby Atmos, Xiaomi Immersive Sound, Head Tracking & whitelist, and 3D Surround / Vocal Enhancement.
 - **Miuix UI & Appearance customization**:
   - home status card and device information;
@@ -49,7 +49,7 @@ An LSPosed module that adds customization features to the **HyperOS game sidebar
 
 - Android 12+ (API 31+; real-time top/bottom bar blur requires Android 13+)
 - LSPosed with libxposed API 102
-- Scope: `com.miui.securitycenter` (required); optional `System Framework (android)` for Game Audio Whitelist and `Joyose (com.xiaomi.joyose)` for UPQ / VRS
+- Scope: `com.miui.securitycenter` (required); optional `System Framework (android)` for Game Audio Whitelist and `Joyose (com.xiaomi.joyose)` for UPQ / VRS / Snapdragon GPU AI FRC
 - A modern HyperOS Game Toolbox that supports `GameToolboxMainView.setRootView(...)`
 - Root is only required for the app's "Restart scope" feature; the module itself does not require root
 
@@ -84,7 +84,7 @@ After opening the app:
 ## Compatibility and Known Limitations
 
 - Designed for the modern HyperOS Game Toolbox with `GameToolboxMainView.setRootView`; layouts or resource IDs may change between Security Center versions.
-- GPU usage depends on the device kernel and sysfs / stock callbacks; some devices may only report 0% or "No data".
+- GPU usage reads stock callbacks, sysfs/devfreq, and `miui.whetstone.mcd` first; on SELinux-restricted MediaTek devices (such as Dimensity 9400 / MT6991 blocking `/sys/kernel/ged` and `/proc/gpufreqv2`), falls back on demand to a lightweight root shell while the sidebar is open (auto-exits after 6 s idle, zero background overhead) if root is granted to the app.
 - Fan RPM reads `miui.util.IMiCharge` and multi-path sysfs first, and lazily falls back to Xiaomi's optical tachometer sensor (`xiaomi.sensor.back_sync`, auto-unregistered when the sidebar closes) on built-in fan devices such as REDMI K90 Ultra where `real_speed` returns an invalid sentinel; devices without a fan or with the fan off show "No data".
 - Charging power and bypass charging depend on device battery and `IMiCharge` support; charging power shows "No data" when unplugged.
 - Custom background capture requires opening the Game Toolbox first; if an orientation has not been captured, the app's default ratio is used.

@@ -1427,6 +1427,33 @@ private fun PageScaffold(
 }
 
 @Composable
+private fun BetaNoticeCard() {
+    val darkUi = LocalPerfDark.current
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.defaultColors(
+            color = if (darkUi) Color(0xFF352C16) else Color(0xFFFFF3D6),
+            contentColor = if (darkUi) Color(0xFFFFE3A3) else Color(0xFF6A4A00)
+        )
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                text = tr(
+                    "当前为测试版（v${BuildConfig.VERSION_NAME}），仅供灰度测试，可能存在不稳定或未完善之处。如遇异常请导出诊断日志反馈。",
+                    "This is a beta build (v${BuildConfig.VERSION_NAME}) for preview testing only and may contain unfinished changes. Export diagnostic logs if you run into any issues."
+                ),
+                fontSize = 13.sp
+            )
+        }
+    }
+}
+
+private fun isBetaVersion(): Boolean {
+    val v = BuildConfig.VERSION_NAME.lowercase()
+    return "beta" in v || "alpha" in v || "rc" in v || "dev" in v
+}
+
+@Composable
 private fun HomePage(
     controller: AppController,
     runtime: RuntimeStatus,
@@ -1449,6 +1476,10 @@ private fun HomePage(
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 10.dp)
             ) {
+                if (isBetaVersion()) {
+                    BetaNoticeCard()
+                    Spacer(Modifier.height(12.dp))
+                }
                 RuntimeCard(runtime, controller.enabled, onRefreshRuntime)
                 Spacer(Modifier.height(12.dp))
                 SmallTitle(
@@ -2343,6 +2374,11 @@ private fun exclusiveFeatureTitle(feature: ExclusiveFeature, english: Boolean): 
     } else {
         "解锁 VRS 可变速率着色"
     }
+    ExclusiveFeature.GAME_GPU_FRC -> if (english) {
+        "Unlock Snapdragon GPU AI FRC"
+    } else {
+        "解锁骁龙 GPU AI 插帧 (GFRC)"
+    }
     ExclusiveFeature.GAME_GYRO_BOOST -> if (english) "Gyroscope boost" else "陀螺仪加速"
     ExclusiveFeature.GAME_HDR -> if (english) {
         "Unlock display style & Game HDR"
@@ -2398,6 +2434,11 @@ private fun exclusiveFeatureHardwareUnsupportedSummary(
         "GPU hardware does not support VRS (requires Adreno 660+) or Joyose is missing"
     } else {
         "当前 GPU 硬件不支持可变速率着色（高通需 Adreno 660 及以上）或缺少 Joyose 服务"
+    }
+    ExclusiveFeature.GAME_GPU_FRC -> if (english) {
+        "Requires Snapdragon 8 Elite/Ultra without discrete display chip and Qualcomm GPP service"
+    } else {
+        "需要无独显芯片的高通旗舰平台（骁龙 8 至尊版/超级至尊版）及系统 GPP 插帧驱动"
     }
     ExclusiveFeature.GAME_GYRO_BOOST -> if (english) {
         "No gyroscope sensor detected; hardware not supported"
@@ -2462,6 +2503,11 @@ private fun exclusiveFeatureSummary(feature: ExclusiveFeature, english: Boolean)
         "Unlock GPU custom panel & VRS whitelist (Snapdragon/MediaTek); restart Security Center & Joyose"
     } else {
         "开放 GPU 自定义与 VRS 白名单（适用未原生开启的骁龙/天玑），需重启手机管家与 Joyose 生效"
+    }
+    ExclusiveFeature.GAME_GPU_FRC -> if (english) {
+        "Enable Qualcomm GFRC hardware AI frame interpolation (for gpp_app_list games like Genshin & HSR); restart Security Center & Joyose"
+    } else {
+        "解锁高通 GFRC 硬件级 AI 插帧（适用系统白名单游戏：原神、星铁等），需重启手机管家与 Joyose 生效"
     }
     ExclusiveFeature.GAME_GYRO_BOOST -> if (english) {
         "Unlock high-rate gyroscope boost for supported FPS games (restart scope)"
@@ -2643,6 +2689,17 @@ private fun ExclusiveFeatureSwitchItem(
                         controller.joyoseScopeEnabled -> tr(
                             "请点右上角重启手机管家与 Joyose 以启用 VRS 解锁",
                             "Tap restart scope for Security Center & Joyose to activate VRS"
+                        )
+                        else -> exclusiveFeatureSummary(feature, english)
+                    }
+                    ExclusiveFeature.GAME_GPU_FRC -> when {
+                        controller.joyoseLoaded -> tr(
+                            "Joyose 已就绪，解除高通 GFRC 硬件 AI 插帧限制（适用系统白名单游戏），重启手机管家生效",
+                            "Joyose ready; unlocks Qualcomm GFRC hardware AI FRC (gpp_app_list games), restart Security Center"
+                        )
+                        controller.joyoseScopeEnabled -> tr(
+                            "请点右上角重启手机管家与 Joyose 以启用高通 GFRC 硬件 AI 插帧",
+                            "Tap restart scope for Security Center & Joyose to activate Qualcomm GFRC AI FRC"
                         )
                         else -> exclusiveFeatureSummary(feature, english)
                     }

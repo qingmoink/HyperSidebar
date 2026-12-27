@@ -424,6 +424,8 @@ class ThemeEntry : XposedModule() {
     @Volatile
     private var inJoyose = false
     @Volatile
+    private var hostAppContext: Context? = null
+    @Volatile
     private var lastSystemPrefsAttemptMs = 0L
     private val systemPrefsLock = Any()
 
@@ -443,7 +445,16 @@ class ThemeEntry : XposedModule() {
                     }
                 }
             }
-            themeEnabled && (ExclusiveFeature.GAME_AUDIO_WHITELIST in unlockedFeatures)
+            val p = remotePrefs
+            if (p != null) {
+                val enabled = runCatching { p.getBoolean(ThemePrefs.KEY_ENABLED, true) }.getOrDefault(themeEnabled)
+                val wl = runCatching {
+                    p.getBoolean(ThemePrefs.KEY_UNLOCK_GAME_AUDIO_WHITELIST, false)
+                }.getOrDefault(ExclusiveFeature.GAME_AUDIO_WHITELIST in unlockedFeatures)
+                enabled && wl
+            } else {
+                themeEnabled && (ExclusiveFeature.GAME_AUDIO_WHITELIST in unlockedFeatures)
+            }
         }
     }
 
@@ -455,7 +466,8 @@ class ThemeEntry : XposedModule() {
                 xposed = this,
                 classLoader = param.classLoader,
                 isUpqEnabled = { isUnlocked(ExclusiveFeature.GAME_UPQ) },
-                isVrsEnabled = { isUnlocked(ExclusiveFeature.GAME_VRS) }
+                isVrsEnabled = { isUnlocked(ExclusiveFeature.GAME_VRS) },
+                isGpuFrcEnabled = { isUnlocked(ExclusiveFeature.GAME_GPU_FRC) }
             )
             return
         }
@@ -546,7 +558,8 @@ class ThemeEntry : XposedModule() {
                     if (key == null ||
                         key == ThemePrefs.KEY_ENABLED ||
                         key == ThemePrefs.KEY_UNLOCK_GAME_UPQ ||
-                        key == ThemePrefs.KEY_UNLOCK_GAME_VRS
+                        key == ThemePrefs.KEY_UNLOCK_GAME_VRS ||
+                        key == ThemePrefs.KEY_UNLOCK_GAME_GPU_FRC
                     ) {
                         themeEnabled = p.getBoolean(ThemePrefs.KEY_ENABLED, true)
                         unlockedFeatures = readUnlockedFeatures(p)
@@ -688,6 +701,8 @@ class ThemeEntry : XposedModule() {
                 if (isUnlocked(ExclusiveFeature.GAME_DYNAMIC_PERFORMANCE)) true else null
             ThemePrefs.PROP_GAME_SUPPORT_YSRE ->
                 if (isUnlocked(ExclusiveFeature.GAME_UPQ)) true else null
+            ThemePrefs.PROP_GAME_GPP_FRC_SUPPORT ->
+                if (isUnlocked(ExclusiveFeature.GAME_GPU_FRC)) true else null
 
             // Video Toolbox & Audio properties
             ThemePrefs.PROP_VIDEO_STYLE_SUPPORT ->
@@ -753,6 +768,9 @@ class ThemeEntry : XposedModule() {
      * MiEffectUtils, and Android Spatializer.
      */
     private fun installFeatureUnlockHooks(classLoader: ClassLoader) {
+        val okHooks = ArrayList<String>()
+        val skippedHooks = ArrayList<String>()
+
         // 1. miui.util.FeatureParser (getBoolean / getStringArray)
         try {
             val parserClass = Class.forName("miui.util.FeatureParser", false, classLoader)
@@ -810,6 +828,7 @@ class ThemeEntry : XposedModule() {
                     }
                     chain.proceed()
                 })
+            okHooks.add("FeatureParser")
             runCatching {
                 val getStringArray = parserClass.getMethod("getStringArray", String::class.java)
                 hook(getStringArray)
@@ -826,6 +845,7 @@ class ThemeEntry : XposedModule() {
                     })
             }
         } catch (t: Throwable) {
+            skippedHooks.add("FeatureParser")
             ModuleLogger.xposed(
                 LogEntryLevel.WARN,
                 "FeatureUnlock",
@@ -834,78 +854,84 @@ class ThemeEntry : XposedModule() {
             )
         }
 
-        // 2. android.os.SystemProperties (getBoolean / get)
-        try {
-            val sysProps = Class.forName("android.os.SystemProperties", false, classLoader)
-            runCatching {
-                val getBool = sysProps.getMethod(
-                    "getBoolean",
-                    String::class.java,
-                    Boolean::class.javaPrimitiveType
-                )
-                hook(getBool)
-                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .setId("hgt-perftheme/feature-unlock-sysprop-bool")
-                    .intercept(XposedInterface.Hooker { chain ->
-                        val override = resolveSysPropOverride(chain.args.getOrNull(0) as? String)
-                        if (override != null) return@Hooker override
-                        chain.proceed()
-                    })
+        // 2. android.os.SystemProperties & miuix.core.util.SystemProperties (getBoolean / get / getInt)
+        // UPQModeUtils and GpuUPQModeUtils read persist.sys.smartop.support_ysre via miuix.core.util.SystemProperties.
+        for (propClassName in arrayOf("android.os.SystemProperties", "miuix.core.util.SystemProperties")) {
+            val shortName = if (propClassName.startsWith("android")) "SysProp" else "MiuixSysProp"
+            try {
+                val sysProps = Class.forName(propClassName, false, classLoader)
+                var hookedAny = false
+                runCatching {
+                    val getBool = sysProps.getMethod(
+                        "getBoolean",
+                        String::class.java,
+                        Boolean::class.javaPrimitiveType
+                    )
+                    hook(getBool)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .setId("hgt-perftheme/feature-unlock-${shortName.lowercase()}-bool")
+                        .intercept(XposedInterface.Hooker { chain ->
+                            val override = resolveSysPropOverride(chain.args.getOrNull(0) as? String)
+                            if (override != null) return@Hooker override
+                            chain.proceed()
+                        })
+                    hookedAny = true
+                }
+                runCatching {
+                    val getStrDef = sysProps.getMethod("get", String::class.java, String::class.java)
+                    hook(getStrDef)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .setId("hgt-perftheme/feature-unlock-${shortName.lowercase()}-str2")
+                        .intercept(XposedInterface.Hooker { chain ->
+                            val override = resolveSysPropOverride(chain.args.getOrNull(0) as? String)
+                            if (override != null) return@Hooker override.toString()
+                            chain.proceed()
+                        })
+                    hookedAny = true
+                }
+                runCatching {
+                    val getStr = sysProps.getMethod("get", String::class.java)
+                    hook(getStr)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .setId("hgt-perftheme/feature-unlock-${shortName.lowercase()}-str1")
+                        .intercept(XposedInterface.Hooker { chain ->
+                            val override = resolveSysPropOverride(chain.args.getOrNull(0) as? String)
+                            if (override != null) return@Hooker override.toString()
+                            chain.proceed()
+                        })
+                    hookedAny = true
+                }
+                runCatching {
+                    val getInt = sysProps.getMethod(
+                        "getInt",
+                        String::class.java,
+                        Int::class.javaPrimitiveType
+                    )
+                    hook(getInt)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .setId("hgt-perftheme/feature-unlock-${shortName.lowercase()}-int")
+                        .intercept(XposedInterface.Hooker { chain ->
+                            val key = chain.args.getOrNull(0) as? String
+                            val result = chain.proceed() as? Int ?: 0
+                            if (key == ThemePrefs.PROP_VIDEO_BOX_VERSION &&
+                                isUnlocked(ExclusiveFeature.VTB_FULL_DISPLAY_STYLE)
+                            ) {
+                                return@Hooker maxOf(result, 2)
+                            }
+                            result
+                        })
+                    hookedAny = true
+                }
+                if (hookedAny) okHooks.add(shortName) else skippedHooks.add(shortName)
+            } catch (_: Throwable) {
+                skippedHooks.add(shortName)
             }
-            runCatching {
-                val getStrDef = sysProps.getMethod("get", String::class.java, String::class.java)
-                hook(getStrDef)
-                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .setId("hgt-perftheme/feature-unlock-sysprop-str2")
-                    .intercept(XposedInterface.Hooker { chain ->
-                        val override = resolveSysPropOverride(chain.args.getOrNull(0) as? String)
-                        if (override != null) return@Hooker override.toString()
-                        chain.proceed()
-                    })
-            }
-            runCatching {
-                val getStr = sysProps.getMethod("get", String::class.java)
-                hook(getStr)
-                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .setId("hgt-perftheme/feature-unlock-sysprop-str1")
-                    .intercept(XposedInterface.Hooker { chain ->
-                        val override = resolveSysPropOverride(chain.args.getOrNull(0) as? String)
-                        if (override != null) return@Hooker override.toString()
-                        chain.proceed()
-                    })
-            }
-            runCatching {
-                val getInt = sysProps.getMethod(
-                    "getInt",
-                    String::class.java,
-                    Int::class.javaPrimitiveType
-                )
-                hook(getInt)
-                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .setId("hgt-perftheme/feature-unlock-sysprop-int")
-                    .intercept(XposedInterface.Hooker { chain ->
-                        val key = chain.args.getOrNull(0) as? String
-                        val result = chain.proceed() as? Int ?: 0
-                        if (key == ThemePrefs.PROP_VIDEO_BOX_VERSION &&
-                            isUnlocked(ExclusiveFeature.VTB_FULL_DISPLAY_STYLE)
-                        ) {
-                            return@Hooker maxOf(result, 2)
-                        }
-                        result
-                    })
-            }
-        } catch (t: Throwable) {
-            ModuleLogger.xposed(
-                LogEntryLevel.WARN,
-                "FeatureUnlock",
-                "android.os.SystemProperties hook skipped",
-                t
-            )
         }
 
         // 3. android.media.VideoBoxVpp (new HyperOS Video Service API)
         runCatching {
             val vppClass = Class.forName("android.media.VideoBoxVpp", false, classLoader)
+            var vppCount = 0
             runCatching {
                 val getCap = vppClass.getMethod("getVppCapability")
                 hook(getCap)
@@ -915,6 +941,7 @@ class ThemeEntry : XposedModule() {
                         val result = chain.proceed() as? IntArray
                         mergeVppCapabilities(result)
                     })
+                vppCount++
             }
             runCatching {
                 val getWl = vppClass.getMethod("getWhitelistByClient", String::class.java)
@@ -925,8 +952,10 @@ class ThemeEntry : XposedModule() {
                         val result = chain.proceed() as? IntArray
                         mergeVppCapabilities(result)
                     })
+                vppCount++
             }
-        }
+            if (vppCount > 0) okHooks.add("VideoBoxVpp($vppCount)") else skippedHooks.add("VideoBoxVpp")
+        }.onFailure { skippedHooks.add("VideoBoxVpp") }
 
         // 4. android.media.audiofx.AudioEffectCenter (Dolby / Spatial / Surround / Vocal)
         runCatching {
@@ -953,11 +982,13 @@ class ThemeEntry : XposedModule() {
                     }
                     chain.proceed()
                 })
-        }
+            okHooks.add("AudioEffectCenter")
+        }.onFailure { skippedHooks.add("AudioEffectCenter") }
 
         // 5. android.media.audiofx.MiEffectUtils (legacy audio & head-tracking helpers)
         runCatching {
             val miEffect = Class.forName("android.media.audiofx.MiEffectUtils", false, classLoader)
+            var miCount = 0
             listOf(
                 "isSupportVideoboxSwitch" to listOf(
                     ExclusiveFeature.VTB_AUDIO_SURROUND_VOCAL,
@@ -987,9 +1018,11 @@ class ThemeEntry : XposedModule() {
                             if (triggers.any { isUnlocked(it) }) return@Hooker true
                             chain.proceed()
                         })
+                    miCount++
                 }
             }
-        }
+            if (miCount > 0) okHooks.add("MiEffectUtils($miCount)") else skippedHooks.add("MiEffectUtils")
+        }.onFailure { skippedHooks.add("MiEffectUtils") }
 
         // 6. android.media.Spatializer.getImmersiveAudioLevel() (API 32+)
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S_V2) {
@@ -1010,24 +1043,87 @@ class ThemeEntry : XposedModule() {
                         }
                         result
                     })
-            }
+                okHooks.add("Spatializer")
+            }.onFailure { skippedHooks.add("Spatializer") }
         }
 
-        // 7. UPQModeUtils cooler check bypass & GpuUPQModeUtils game eligibility (Genshin + HSR)
+        // 7. UPQ cooler check bypass (obfuscation-proof via Settings.Global MI_COOLER_BT_STATUS),
+        //    GpuUPQModeUtils game eligibility, AND IGPUTunerInterface$Stub$Proxy (AIDL client-side
+        //    fallback so UPQ/VRS work even if Joyose's internal Stub class shifted or was not hooked).
         runCatching {
-            val upqUtils = Class.forName("com.miui.gamebooster.utils.UPQModeUtils", false, classLoader)
-            val coolerMethod = upqUtils.getDeclaredMethod("e")
-            if (coolerMethod.returnType == Boolean::class.javaPrimitiveType) {
-                coolerMethod.isAccessible = true
-                hook(coolerMethod)
+            val getGlobal = android.provider.Settings.Global::class.java.getMethod(
+                "getString",
+                android.content.ContentResolver::class.java,
+                String::class.java
+            )
+            hook(getGlobal)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .setId("hgt-perftheme/feature-unlock-upq-cooler-setting")
+                .intercept(XposedInterface.Hooker { chain ->
+                    if (chain.args.getOrNull(1) == "MI_COOLER_BT_STATUS" &&
+                        isUnlocked(ExclusiveFeature.GAME_UPQ)
+                    ) {
+                        return@Hooker "1"
+                    }
+                    chain.proceed()
+                })
+            okHooks.add("UPQCoolerSetting")
+        }.onFailure { skippedHooks.add("UPQCoolerSetting") }
+
+        runCatching {
+            val proxyClass = listOf(
+                "com.xiaomi.joyose.securitycenter.IGPUTunerInterface\$Stub\$Proxy",
+                "com.xiaomi.joyose.securitycenter.IGPUTunerInterface\$Stub\$a"
+            ).firstNotNullOfOrNull { name ->
+                runCatching { Class.forName(name, false, classLoader) }.getOrNull()
+            } ?: throw ClassNotFoundException("IGPUTunerInterface proxy not found")
+            var proxyCount = 0
+            runCatching {
+                val m = proxyClass.getMethod("checkSupportGpuTuner")
+                hook(m)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .setId("hgt-perftheme/feature-unlock-upq-cooler")
+                    .setId("hgt-perftheme/sc-gputuner-proxy-support")
                     .intercept(XposedInterface.Hooker { chain ->
-                        if (isUnlocked(ExclusiveFeature.GAME_UPQ)) return@Hooker true
+                        if (isUnlocked(ExclusiveFeature.GAME_UPQ) ||
+                            isUnlocked(ExclusiveFeature.GAME_VRS)
+                        ) {
+                            return@Hooker true
+                        }
                         chain.proceed()
                     })
+                proxyCount++
             }
-        }
+            runCatching {
+                val m = proxyClass.getMethod("getSupportVRSAppStatus")
+                hook(m)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/sc-gputuner-proxy-vrs")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val original = chain.proceed() as? String
+                        if (!isUnlocked(ExclusiveFeature.GAME_VRS)) return@Hooker original
+                        runCatching {
+                            JoyoseGpuHook.buildExpandedVrsJson(original, hostAppContext)
+                        }.getOrDefault(original)
+                    })
+                proxyCount++
+            }
+            runCatching {
+                val m = proxyClass.getMethod("getSupportUPQModeAppList")
+                hook(m)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/sc-gputuner-proxy-upq")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val original = chain.proceed() as? String
+                        if (!isUnlocked(ExclusiveFeature.GAME_UPQ)) return@Hooker original
+                        runCatching {
+                            JoyoseGpuHook.buildExpandedUpqJson(original)
+                        }.getOrDefault(original)
+                    })
+                proxyCount++
+            }
+            if (proxyCount > 0) okHooks.add("GpuTunerProxy($proxyCount)") else skippedHooks.add("GpuTunerProxy")
+        }.onFailure { skippedHooks.add("GpuTunerProxy") }
+
         runCatching {
             val gpuUpqUtils = Class.forName(
                 "com.miui.gamebooster.utils.gpu.GpuUPQModeUtils",
@@ -1054,13 +1150,18 @@ class ThemeEntry : XposedModule() {
                         }
                         chain.proceed()
                     })
+                okHooks.add("GpuUPQModeUtils")
+            } else {
+                skippedHooks.add("GpuUPQModeUtils")
             }
-        }
+        }.onFailure { skippedHooks.add("GpuUPQModeUtils") }
 
+        val activeList = unlockedFeatures.joinToString(",") { it.name }
         ModuleLogger.xposed(
             LogEntryLevel.INFO,
             "FeatureUnlock",
-            "Feature unlock hooks installed (active=${unlockedFeatures.size})"
+            "Feature unlock hooks installed (active=${unlockedFeatures.size}: [$activeList], " +
+                "ok=[${okHooks.joinToString(",")}], skipped=[${skippedHooks.joinToString(",")}])"
         )
     }
 
@@ -1076,10 +1177,21 @@ class ThemeEntry : XposedModule() {
                     val res = chain.proceed()
                     val app = chain.thisObject as? Context
                     if (app != null) {
+                        hostAppContext = app.applicationContext ?: app
+                        ModuleLogger.bindXposedContext(app)
                         reportNativeFeaturesOnce(app)
+                        val apkPath = app.applicationInfo?.sourceDir
+                        GameHdrHook.install(
+                            xposed = this,
+                            context = app,
+                            apkPath = apkPath,
+                            classLoader = classLoader
+                        ) {
+                            isUnlocked(ExclusiveFeature.GAME_HDR)
+                        }
                         MacroBlacklistHook.installAsync(
                             xposed = this,
-                            apkPath = app.applicationInfo?.sourceDir,
+                            apkPath = apkPath,
                             classLoader = classLoader
                         ) {
                             isUnlocked(ExclusiveFeature.GAME_MACRO_BLACKLIST)

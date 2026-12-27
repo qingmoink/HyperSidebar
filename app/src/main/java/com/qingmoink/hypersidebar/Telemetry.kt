@@ -9,7 +9,9 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.BatteryManager
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
+import android.os.Parcel
 import android.os.SystemClock
 import android.util.Log
 import java.io.File
@@ -67,6 +69,8 @@ internal object Telemetry {
     // while the fan is running.
     private const val XIAOMI_FAN_SYNC_SENSOR_TYPE = 33_171_234
     private const val XIAOMI_FAN_SYNC_SENSOR_STRING_TYPE = "xiaomi.sensor.back_sync"
+    private const val XIAOMI_MCD_SERVICE = "miui.whetstone.mcd"
+    private const val XIAOMI_MCD_TX_GPU_USAGE = 10
     private const val FAN_SENSOR_SAMPLING_PERIOD_US = 200_000
     private const val FAN_SENSOR_FIRST_SAMPLE_WAIT_MS = 350L
     private const val FAN_SENSOR_STALE_MS = 3_000L
@@ -76,6 +80,7 @@ internal object Telemetry {
     private val intervalRegex = Regex("""([0-9]{1,20})\s+([0-9]{1,20})""")
     private val numberRegex = Regex("""-?[0-9]+(?:\.[0-9]+)?""")
     private val devfreqLoadRegex = Regex("""^\s*([0-9]{1,3}(?:\.[0-9]{1,3})?)""")
+    private val gpufreqStatusLoadRegex = Regex("""(?i)(?:gpu[-_\s]*)?loading\s*[:=]\s*([0-9]{1,3}(?:\.[0-9]{1,3})?)\s*%?""")
 
     private sealed class FanSource {
         data class ImiCharge(val instance: Any, val getPathMethod: Method) : FanSource()
@@ -87,7 +92,8 @@ internal object Telemetry {
         val path: String,
         val interval: Boolean = false,
         val devfreq: Boolean = false,
-        val multiColumn: Boolean = false
+        val multiColumn: Boolean = false,
+        val statusText: Boolean = false
     )
 
     @Volatile
@@ -159,6 +165,27 @@ internal object Telemetry {
     private var cachedGpuNode: GpuNode? = null
 
     @Volatile
+    private var useMcdGpu: Boolean = false
+
+    @Volatile
+    private var mcdGpuUnavailable: Boolean = false
+
+    @Volatile
+    private var mcdBinder: IBinder? = null
+
+    @Volatile
+    private var mcdLastDiag: String? = null
+
+    @Volatile
+    private var useRootGpu: Boolean = false
+
+    @Volatile
+    private var rootGpuUnavailable: Boolean = false
+
+    @Volatile
+    private var rootGpuLastDiag: String? = null
+
+    @Volatile
     private var gpuSysfsUnavailable: Boolean = false
 
     @Volatile
@@ -207,6 +234,8 @@ internal object Telemetry {
         GpuNode("/sys/kernel/ged/hal/gpu_utilization", multiColumn = true),
         GpuNode("/sys/kernel/debug/ged/hal/gpu_utilization", multiColumn = true),
         GpuNode("/proc/ged/hal/gpu_utilization", multiColumn = true),
+        GpuNode("/proc/gpufreqv2/loading", multiColumn = true),
+        GpuNode("/proc/gpufreqv2/gpufreq_status", statusText = true),
         GpuNode("/proc/mali/utilization", multiColumn = true),
         GpuNode("/sys/devices/platform/13000000.mali/utilization", devfreq = true),
         GpuNode("/sys/devices/platform/13000000.mali/gpu_utilization", devfreq = true),
@@ -215,6 +244,9 @@ internal object Telemetry {
         GpuNode("/sys/kernel/gpu/gpu_utilization"),
         GpuNode("/sys/class/misc/mali0/device/utilization", devfreq = true),
         GpuNode("/sys/class/misc/mali0/device/utilisation", devfreq = true),
+        GpuNode("/sys/class/misc/mali0/device/gpu_utilization", multiColumn = true),
+        GpuNode("/sys/class/misc/mali0/device/gpu_loading", multiColumn = true),
+        GpuNode("/sys/class/misc/mali0/device/dvfs_utilization", multiColumn = true),
         GpuNode("/sys/kernel/debug/gpu/gpu_utilization", multiColumn = true)
     )
     private val intervalNodes = listOf(
@@ -307,57 +339,205 @@ internal object Telemetry {
      * gpubusy (busy/total) still moves, and vice versa. Once a node reports a
      * non-zero value, cache it so subsequent polls only read that single file.
      */
-    fun readGpuSample(): GpuState? {
-        if (gpuSysfsUnavailable) return null
+    fun readGpuSample(context: Context? = null): GpuState? {
+        if (useRootGpu) {
+            if (context != null) {
+                readGpuViaRootProvider(context)?.let { return it }
+            }
+            useRootGpu = false
+        }
 
-        cachedGpuNode?.let { cached ->
-            readGpuNode(cached)?.let { return it }
-            cachedGpuNode = null
-        }
+        if (!gpuSysfsUnavailable) {
+            if (useMcdGpu) {
+                readMcdGpuUsage()?.let { return it }
+                useMcdGpu = false
+            }
 
-        var zeroSample: GpuState? = null
-        val diagNotes = if (!loggedGpuProbeSummary) ArrayList<String>() else null
-        for (node in gpuNodes) {
-            val sample = readGpuNode(node, diagNotes) ?: continue
-            if (sample.percent > 0.0) {
-                cachedGpuNode = node
-                logGpuProbeOutcome(sample, diagNotes)
-                return sample
+            cachedGpuNode?.let { cached ->
+                readGpuNode(cached)?.let { return it }
+                cachedGpuNode = null
             }
-            if (zeroSample == null) zeroSample = sample
-        }
-        readDevfreqGpuLoad(diagNotes)?.let { (node, sample) ->
-            if (sample.percent > 0.0) {
-                cachedGpuNode = node
-                logGpuProbeOutcome(sample, diagNotes)
-                return sample
+
+            var zeroSample: GpuState? = null
+            val diagNotes = if (!loggedGpuProbeSummary) ArrayList<String>() else null
+            for (node in gpuNodes) {
+                val sample = readGpuNode(node, diagNotes) ?: continue
+                if (sample.percent > 0.0) {
+                    cachedGpuNode = node
+                    logGpuProbeOutcome(sample, diagNotes)
+                    return sample
+                }
+                if (zeroSample == null) zeroSample = sample
             }
-            if (zeroSample == null) zeroSample = sample
-        }
-        readPlatformGpuLoad(diagNotes)?.let { (node, sample) ->
-            if (sample.percent > 0.0) {
-                cachedGpuNode = node
-                logGpuProbeOutcome(sample, diagNotes)
-                return sample
+            readDevfreqGpuLoad(diagNotes)?.let { (node, sample) ->
+                if (sample.percent > 0.0) {
+                    cachedGpuNode = node
+                    logGpuProbeOutcome(sample, diagNotes)
+                    return sample
+                }
+                if (zeroSample == null) zeroSample = sample
             }
-            if (zeroSample == null) zeroSample = sample
-        }
-        for (node in intervalNodes) {
-            val sample = readGpuNode(node, diagNotes) ?: continue
-            if (sample.percent > 0.0) {
-                cachedGpuNode = node
-                logGpuProbeOutcome(sample, diagNotes)
-                return sample
+            readPlatformGpuLoad(diagNotes)?.let { (node, sample) ->
+                if (sample.percent > 0.0) {
+                    cachedGpuNode = node
+                    logGpuProbeOutcome(sample, diagNotes)
+                    return sample
+                }
+                if (zeroSample == null) zeroSample = sample
             }
-            if (zeroSample == null) zeroSample = sample
-        }
-        if (zeroSample == null) {
+            for (node in intervalNodes) {
+                val sample = readGpuNode(node, diagNotes) ?: continue
+                if (sample.percent > 0.0) {
+                    cachedGpuNode = node
+                    logGpuProbeOutcome(sample, diagNotes)
+                    return sample
+                }
+                if (zeroSample == null) zeroSample = sample
+            }
+            // Fallback to Xiaomi's privileged native daemon (miui.whetstone.mcd transact 10),
+            // matching SecurityCenter's GPUUtils.
+            readMcdGpuUsage(diagNotes)?.let { sample ->
+                if (sample.percent > 0.0) {
+                    useMcdGpu = true
+                    logGpuProbeOutcome(sample, diagNotes)
+                    return sample
+                }
+                if (zeroSample == null) zeroSample = sample
+            }
+            if (zeroSample != null) {
+                logGpuProbeOutcome(zeroSample, diagNotes)
+                return zeroSample
+            }
             gpuSysfsUnavailable = true
+            // All non-root sources failed (e.g. MediaTek MT6991 SELinux denial on /sys/kernel/ged & /proc/gpufreqv2).
+            // Fall back to the companion app's on-demand Root GPU helper if available.
+            if (context != null && !rootGpuUnavailable) {
+                readGpuViaRootProvider(context, diagNotes)?.let { sample ->
+                    useRootGpu = true
+                    logGpuProbeOutcome(sample, diagNotes)
+                    return sample
+                }
+            }
             logGpuProbeOutcome(null, diagNotes)
-        } else {
-            logGpuProbeOutcome(zeroSample, diagNotes)
+            return null
         }
-        return zeroSample
+
+        if (context != null && !rootGpuUnavailable) {
+            readGpuViaRootProvider(context)?.let { sample ->
+                useRootGpu = true
+                return sample
+            }
+        }
+        return null
+    }
+
+    /**
+     * Queries HyperSidebar's companion `PreviewProvider` for on-demand Root GPU
+     * utilization when `system_app` SELinux denies all direct GPU nodes.
+     */
+    private fun readGpuViaRootProvider(
+        context: Context,
+        diagNotes: MutableList<String>? = null
+    ): GpuState? {
+        if (rootGpuUnavailable) return null
+        return try {
+            val reply = context.contentResolver.call(
+                PreviewProvider.CONTENT_URI,
+                PreviewProvider.METHOD_READ_GPU_ROOT,
+                null,
+                null
+            )
+            if (reply == null) {
+                rootGpuLastDiag = "provider_null"
+                diagNotes?.add("rootGpu:provider_null")
+                rootGpuUnavailable = true
+                return null
+            }
+            if (reply.getBoolean(PreviewProvider.EXTRA_GPU_OK, false)) {
+                val pct = reply.getDouble(PreviewProvider.EXTRA_GPU_PERCENT, -1.0)
+                val src = reply.getString(PreviewProvider.EXTRA_GPU_SOURCE).orEmpty()
+                if (pct in 0.0..100.0) {
+                    rootGpuLastDiag = "ok:$src=$pct"
+                    diagNotes?.add("rootGpu:$src=$pct")
+                    return GpuState(pct, "root:$src")
+                }
+            }
+            val diag = reply.getString(PreviewProvider.EXTRA_GPU_DIAG).orEmpty()
+            rootGpuLastDiag = diag.ifBlank { "root_failed" }
+            diagNotes?.add("rootGpu:${rootGpuLastDiag!!.lineSequence().firstOrNull().orEmpty()}")
+            if (reply.getBoolean(PreviewProvider.EXTRA_GPU_PERMANENT_FAIL, true)) {
+                rootGpuUnavailable = true
+            }
+            null
+        } catch (t: Throwable) {
+            rootGpuLastDiag = "ipc_err:${t.javaClass.simpleName}:${t.message?.take(48)}"
+            diagNotes?.add("rootGpu:$rootGpuLastDiag")
+            rootGpuUnavailable = true
+            null
+        }
+    }
+
+    /**
+     * Queries Xiaomi's native `miui.whetstone.mcd` daemon via Binder transact(10),
+     * the same IPC channel used by SecurityCenter's `GPUUtils`.
+     */
+    private fun readMcdGpuUsage(diagNotes: MutableList<String>? = null): GpuState? {
+        if (mcdGpuUnavailable) return null
+        val binder = resolveMcdBinder(diagNotes) ?: run {
+            mcdGpuUnavailable = true
+            return null
+        }
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        return try {
+            data.writeInterfaceToken(XIAOMI_MCD_SERVICE)
+            val ok = binder.transact(XIAOMI_MCD_TX_GPU_USAGE, data, reply, 0)
+            if (!ok) {
+                mcdLastDiag = "transact_false"
+                diagNotes?.add("mcd:transact_false")
+                mcdGpuUnavailable = true
+                return null
+            }
+            reply.readException()
+            val value = reply.readInt()
+            mcdLastDiag = "ret=$value"
+            if (value in 0..100) {
+                diagNotes?.add("mcd=$value")
+                GpuState(value.toDouble(), "binder:$XIAOMI_MCD_SERVICE")
+            } else {
+                diagNotes?.add("mcd:ret=$value")
+                mcdGpuUnavailable = true
+                null
+            }
+        } catch (t: Throwable) {
+            mcdLastDiag = "err:${t.javaClass.simpleName}:${t.message?.take(48)}"
+            diagNotes?.add("mcd:$mcdLastDiag")
+            mcdBinder = null
+            mcdGpuUnavailable = true
+            null
+        } finally {
+            data.recycle()
+            reply.recycle()
+        }
+    }
+
+    private fun resolveMcdBinder(diagNotes: MutableList<String>?): IBinder? {
+        mcdBinder?.takeIf { runCatching { it.isBinderAlive }.getOrDefault(false) }?.let { return it }
+        return try {
+            val sm = Class.forName("android.os.ServiceManager")
+            val checkService = sm.getDeclaredMethod("checkService", String::class.java)
+            val binder = checkService.invoke(null, XIAOMI_MCD_SERVICE) as? IBinder
+            if (binder == null) {
+                mcdLastDiag = "service_null"
+                diagNotes?.add("mcd:service_null")
+            }
+            mcdBinder = binder
+            binder
+        } catch (t: Throwable) {
+            mcdLastDiag = "lookup_err:${t.javaClass.simpleName}"
+            diagNotes?.add("mcd:$mcdLastDiag")
+            null
+        }
     }
 
     private fun logGpuProbeOutcome(selected: GpuState?, diagNotes: List<String>?) {
@@ -368,7 +548,7 @@ internal object Telemetry {
             ModuleLogger.xposed(
                 LogEntryLevel.INFO,
                 "GPU",
-                "GPU sysfs probed: selected=${selected.source} value=${selected.percent}" +
+                "GPU source probed: selected=${selected.source} value=${selected.percent}" +
                     if (details.isNotEmpty()) " | notes=$details" else ""
             )
         } else {
@@ -377,7 +557,7 @@ internal object Telemetry {
                 LogEntryLevel.WARN,
                 "GPU",
                 buildString {
-                    append("No readable GPU sysfs node found")
+                    append("No readable GPU source found")
                     if (details.isNotEmpty()) append("\nprobed: $details")
                     if (snapshot.isNotEmpty()) append("\n$snapshot")
                 }
@@ -386,34 +566,66 @@ internal object Telemetry {
     }
 
     /**
-     * Runs once only when all known GPU sysfs nodes fail. Lists candidate
+     * Runs once only when all known GPU sysfs/binder sources fail. Lists candidate
      * kernel directories/files so unfamiliar SoCs (e.g. MediaTek Dimensity)
      * can be diagnosed directly from an exported Xposed log.
      */
     private fun collectGpuFailureSnapshot(): String {
         val parts = ArrayList<String>()
-        val gpuNameHint = Regex("gpu|mali|mfg|kgsl|adreno|ged|pvr|g3d|img", RegexOption.IGNORE_CASE)
+        val gpuNameHint = Regex("gpu|mali|mfg|kgsl|adreno|ged|pvr|g3d", RegexOption.IGNORE_CASE)
+        val noiseAttrs = setOf(
+            "driver", "driver_override", "modalias", "of_node", "power",
+            "subsystem", "uevent", "waiting_for_supplier"
+        )
 
-        val devfreqEntries = runCatching {
-            File("/sys/class/devfreq").listFiles()?.map { it.name }?.sorted()?.take(24)
+        mcdLastDiag?.let { parts.add("mcd=$it") }
+        rootGpuLastDiag?.let { parts.add("rootGpu=$it") }
+
+        val devfreqDirs = runCatching {
+            File("/sys/class/devfreq").listFiles()?.sortedBy { it.name }
         }.getOrNull()
-        if (!devfreqEntries.isNullOrEmpty()) {
-            parts.add("devfreq=${devfreqEntries.joinToString(",")}")
+        if (!devfreqDirs.isNullOrEmpty()) {
+            parts.add("devfreq=${devfreqDirs.take(24).joinToString(",") { it.name }}")
+            val devfreqDetail = ArrayList<String>()
+            for (dir in devfreqDirs) {
+                if (!gpuNameHint.containsMatchIn(dir.name)) continue
+                val attrs = runCatching {
+                    dir.listFiles()?.map { it.name }?.filterNot { it in noiseAttrs }?.sorted()?.take(20)
+                }.getOrNull()
+                devfreqDetail.add(
+                    if (attrs != null) "${dir.name}=[${attrs.joinToString(",")}]"
+                    else "${dir.name}=unreadable"
+                )
+                val devSub = File(dir, "device")
+                val devSubAttrs = runCatching {
+                    devSub.listFiles()
+                        ?.map { it.name }
+                        ?.filterNot { it in noiseAttrs || it.startsWith("supplier:") || it.startsWith("consumer:") }
+                        ?.sorted()
+                        ?.take(20)
+                }.getOrNull()
+                if (!devSubAttrs.isNullOrEmpty()) {
+                    devfreqDetail.add("${dir.name}/device=[${devSubAttrs.joinToString(",")}]")
+                }
+            }
+            if (devfreqDetail.isNotEmpty()) {
+                parts.add("devfreqGpu=${devfreqDetail.joinToString("; ")}")
+            }
         } else {
             parts.add("devfreq=unreadable_or_empty")
         }
 
         val platformMatches = ArrayList<String>()
         for (parent in listOf("/sys/devices/platform", "/sys/devices/platform/soc")) {
-            val dirs = runCatching { File(parent).listFiles() }.getOrNull() ?: continue
+            val dirs = runCatching { File(parent).listFiles()?.sortedBy { it.name } }.getOrNull() ?: continue
             for (dir in dirs) {
                 if (!gpuNameHint.containsMatchIn(dir.name)) continue
                 val childAttrs = runCatching {
                     dir.listFiles()
-                        ?.filter { it.isFile && (it.name.contains("load", true) || it.name.contains("util", true) || it.name.contains("busy", true) || it.name.contains("freq", true)) }
                         ?.map { it.name }
+                        ?.filterNot { it in noiseAttrs || it.startsWith("supplier:") || it.startsWith("consumer:") }
                         ?.sorted()
-                        ?.take(8)
+                        ?.take(12)
                 }.getOrNull().orEmpty()
                 val label = if (childAttrs.isNotEmpty()) {
                     "${dir.path}[${childAttrs.joinToString(",")}]"
@@ -421,17 +633,20 @@ internal object Telemetry {
                     dir.path
                 }
                 platformMatches.add(label)
-                if (platformMatches.size >= 12) break
+                if (platformMatches.size >= 16) break
             }
-            if (platformMatches.size >= 12) break
+            if (platformMatches.size >= 16) break
         }
         if (platformMatches.isNotEmpty()) {
             parts.add("platformGpu=${platformMatches.joinToString("; ")}")
         }
 
         val gedDirs = listOf(
+            "/sys/module/ged",
             "/sys/module/ged/parameters",
+            "/sys/kernel/ged",
             "/sys/kernel/ged/hal",
+            "/proc/ged",
             "/proc/ged/hal",
             "/proc/gpufreqv2",
             "/proc/gpufreq",
@@ -462,7 +677,17 @@ internal object Telemetry {
                 ?.take(8)
         }.getOrNull().orEmpty()
         if (miscGpu.isNotEmpty()) {
-            parts.add("misc=${miscGpu.joinToString(",")}")
+            val miscDetails = miscGpu.map { name ->
+                val devAttrs = runCatching {
+                    File("/sys/class/misc/$name/device").listFiles()
+                        ?.map { it.name }
+                        ?.filterNot { it in noiseAttrs || it.startsWith("supplier:") || it.startsWith("consumer:") }
+                        ?.sorted()
+                        ?.take(16)
+                }.getOrNull()
+                if (!devAttrs.isNullOrEmpty()) "$name/device=[${devAttrs.joinToString(",")}]" else name
+            }
+            parts.add("misc=${miscDetails.joinToString("; ")}")
         }
 
         return parts.joinToString("\n")
@@ -479,6 +704,7 @@ internal object Telemetry {
         }
         val value = when {
             node.interval -> parseInterval(raw)
+            node.statusText -> parseGpuFreqStatusLoad(raw)
             node.multiColumn -> parseMultiColumnGpuLoad(raw)
             node.devfreq -> parseDevfreqLoad(raw)
             else -> parsePercent(raw)
@@ -499,15 +725,25 @@ internal object Telemetry {
     private fun readDevfreqGpuLoad(diagNotes: MutableList<String>? = null): Pair<GpuNode, GpuState>? {
         var zero: Pair<GpuNode, GpuState>? = null
         val dirs = runCatching { File("/sys/class/devfreq").listFiles() }.getOrNull() ?: return null
+        val directFiles = listOf("load", "utilization", "utilisation", "gpu_loading", "gpu_utilization", "gpu_busy", "busy")
+        val deviceFiles = listOf("utilization", "utilisation", "gpu_utilization", "gpu_loading", "gpu_busy", "load", "dvfs_utilization")
         for (dir in dirs) {
             val name = dir.name.lowercase()
             if (!(name.contains("gpu") || name.contains("kgsl") ||
                     name.contains("adreno") || name.contains("mali") ||
                     name.contains("3d0") || name.contains("mfg"))
             ) continue
-            for (file in listOf("load", "utilization", "utilisation", "gpu_loading", "gpu_utilization")) {
+            for (file in directFiles) {
                 val path = dir.path + "/" + file
                 val node = GpuNode(path, devfreq = true)
+                val sample = readGpuNode(node, diagNotes) ?: continue
+                val pair = node to sample
+                if (sample.percent > 0.0) return pair
+                if (zero == null) zero = pair
+            }
+            for (file in deviceFiles) {
+                val path = dir.path + "/device/" + file
+                val node = GpuNode(path, multiColumn = true)
                 val sample = readGpuNode(node, diagNotes) ?: continue
                 val pair = node to sample
                 if (sample.percent > 0.0) return pair
@@ -518,11 +754,15 @@ internal object Telemetry {
     }
 
     /**
-     * Scans MediaTek/ARM platform GPU directories (e.g. /sys/devices/platform/13000000.mali
-     * or /sys/devices/platform/soc/*mali*/*mfg*) once during discovery.
+     * Scans MediaTek/ARM platform GPU directories (e.g. /sys/devices/platform/13000000.mali,
+     * /sys/devices/platform/48000000.mali, or /sys/devices/platform/soc/*mali*/*mfg*) once during discovery.
      */
     private fun readPlatformGpuLoad(diagNotes: MutableList<String>? = null): Pair<GpuNode, GpuState>? {
         var zero: Pair<GpuNode, GpuState>? = null
+        val attrFiles = listOf(
+            "utilization", "utilisation", "gpu_utilization",
+            "gpu_loading", "gpu_busy", "load", "loading", "dvfs_utilization"
+        )
         for (parent in listOf("/sys/devices/platform", "/sys/devices/platform/soc")) {
             val dirs = runCatching { File(parent).listFiles() }.getOrNull() ?: continue
             for (dir in dirs) {
@@ -531,7 +771,7 @@ internal object Telemetry {
                 if (!(name.contains("mali") || name.contains("mfg") || name.contains("gpufreq"))) {
                     continue
                 }
-                for (file in listOf("utilization", "utilisation", "gpu_utilization", "gpu_loading", "gpu_busy")) {
+                for (file in attrFiles) {
                     val path = dir.path + "/" + file
                     val node = GpuNode(path, multiColumn = true)
                     val sample = readGpuNode(node, diagNotes) ?: continue
@@ -545,12 +785,21 @@ internal object Telemetry {
     }
 
     /**
+     * Parses MediaTek `/proc/gpufreqv2/gpufreq_status` multi-line text for GPU loading.
+     */
+    internal fun parseGpuFreqStatusLoad(raw: String): Double? {
+        val match = gpufreqStatusLoadRegex.find(raw) ?: return null
+        val value = match.groupValues[1].toDoubleOrNull() ?: return null
+        return value.takeIf { it in 0.0..100.0 }
+    }
+
+    /**
      * Parses MediaTek GED / Mali multi-column utilization strings such as:
      * - "42 15 43" (Loading Block Idle -> 42%)
      * - "gpu/cljs0/cljs1=42/42/0" (-> 42%)
      * - "42@800000000Hz" or "42%" (-> 42%)
      */
-    private fun parseMultiColumnGpuLoad(raw: String): Double? {
+    internal fun parseMultiColumnGpuLoad(raw: String): Double? {
         parseDevfreqLoad(raw)?.let { return it }
         val trimmed = raw.trim()
         val afterEq = trimmed.substringAfter('=', trimmed).trim()
@@ -577,6 +826,8 @@ internal object Telemetry {
         val value = text.removeSuffix("%").trim().toDoubleOrNull() ?: return null
         return value.takeIf { it in 0.0..100.0 }
     }
+
+    internal fun parseIntervalGpuLoad(raw: String): Double? = parseInterval(raw)
 
     private fun parseInterval(raw: String): Double? {
         val match = intervalRegex.matchEntire(raw.trim()) ?: return null
@@ -808,10 +1059,19 @@ internal object Telemetry {
                 appCtx.getSystemService(SensorManager::class.java)
             }.getOrNull() ?: return null
             val found = runCatching {
-                manager.getDefaultSensor(XIAOMI_FAN_SYNC_SENSOR_TYPE)
-                    ?: manager.getSensorList(Sensor.TYPE_ALL).firstOrNull {
-                        it.stringType == XIAOMI_FAN_SYNC_SENSOR_STRING_TYPE
-                    }
+                val allSensors = manager.getSensorList(Sensor.TYPE_ALL)
+                allSensors.firstOrNull {
+                    it.stringType == XIAOMI_FAN_SYNC_SENSOR_STRING_TYPE
+                } ?: manager.getDefaultSensor(XIAOMI_FAN_SYNC_SENSOR_TYPE)?.takeIf { candidate ->
+                    // Vendor sensor type IDs (e.g. 33171234) are reused across Xiaomi models:
+                    // on fanless devices like Xiaomi M154FF (madrid), 33171234 is
+                    // `xiaomi.sensor.phone_attitude`, NOT a fan tachometer.
+                    val st = candidate.stringType.orEmpty().lowercase()
+                    val nm = candidate.name.orEmpty().lowercase()
+                    st == XIAOMI_FAN_SYNC_SENSOR_STRING_TYPE ||
+                        "back_sync" in st || "back_sync" in nm ||
+                        "sip1328" in nm || "fan" in st || "fan" in nm
+                }
             }.getOrNull()
             if (found != null) {
                 fanSensorManager = manager
