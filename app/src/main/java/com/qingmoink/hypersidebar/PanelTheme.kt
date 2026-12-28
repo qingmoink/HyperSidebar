@@ -121,6 +121,7 @@ internal class PanelTheme(
     private var modeIsPerformance = true
     private var bypassCard: BypassPowerCardView? = null
     private val origSmallItemTopMargins = WeakHashMap<View, Int>()
+    private var origGridPaddingBottom: Int? = null
     private var externalPalette: SidebarPalette? = null
     private var externalTypeface: android.graphics.Typeface? = null
 
@@ -924,55 +925,94 @@ internal class PanelTheme(
         val smallItems = visibleChildren.filter { it.width <= bigThreshold }
         if (bigCards.isEmpty()) return
 
-        val cardLeft = bigCards.minOf { it.left }
-        val cardRight = bigCards.maxOf { it.right }
+        val bigRows = groupByBaseTopRow(bigCards)
+        val lastBigRow = bigRows.lastOrNull() ?: return
+
+        // Use the last full 2-column big-card row as the reference for width, height, and
+        // left/right column metrics so an odd single-card row (e.g. 3 big cards where small
+        // items share the right half of row 2) can never skew height or alignment.
+        val styleRow = bigRows.lastOrNull { it.size >= 2 } ?: lastBigRow
+        val cardLeft = styleRow.minOf { it.left }
+        val cardRight = if (styleRow.size >= 2) {
+            styleRow.maxOf { it.right }
+        } else {
+            maxOf(bigCards.maxOf { it.right }, visibleChildren.maxOf { it.right })
+        }
         val cardWidth = cardRight - cardLeft
         if (cardWidth <= 0) return
 
-        val bigRows = groupByTopRow(bigCards)
-        val lastBigRow = bigRows.lastOrNull() ?: return
-        val lastBigBottom = lastBigRow.maxOf { it.bottom }
-        val cardHeight = lastBigRow.maxOf { it.height }
+        val rawCardHeight = styleRow.minOf { it.height }
+        val maxSaneCardHeight = (grid.width * 0.45f).toInt().coerceAtLeast(context.dp(48))
+        val cardHeight = rawCardHeight.coerceAtMost(maxSaneCardHeight)
         if (cardHeight <= 0) return
 
-        val sortedLastBig = lastBigRow.sortedBy { it.left }
-        val leftStockCard = sortedLastBig.firstOrNull { child ->
-            textViews(child).any { it.text?.toString()?.contains("网络") == true }
-        } ?: sortedLastBig.first()
-        val rightStockCard = sortedLastBig.firstOrNull { it !== leftStockCard }
+        val sortedStyleRow = styleRow.sortedBy { it.left }
+        val leftStockCard = sortedStyleRow.first()
+        val rightStockCard = sortedStyleRow.getOrNull(1)
         if (leftStockCard is ViewGroup) {
             card.applyStyleFromStockCards(leftStockCard, rightStockCard, cardWidth, cardHeight)
         }
 
-        val stockRowGap = computeStockRowGap(bigRows, smallItems)
-        val targetTop = lastBigBottom + stockRowGap
+        // Partition small items into:
+        // 1) sameRowSmallItems: share a GridLayoutManager row with lastBigRow (happens when
+        //    there is an odd number of big cards, e.g. 3 big cards in a 4-column grid).
+        //    NEVER add topMargin to these, otherwise GridLayoutManager stretches the sibling
+        //    big card vertically in an exponential runaway loop!
+        // 2) belowSmallItems: strictly in rows below lastBigRow.
+        val lastBigRowBaseTop = lastBigRow.minOf { unmarginedTop(it) }
+        val sameRowCutoff = lastBigRowBaseTop + (cardHeight / 2).coerceAtLeast(context.dp(8))
+        val sameRowSmallItems = ArrayList<View>()
+        val belowSmallItems = ArrayList<View>()
+        for (item in smallItems) {
+            if (unmarginedTop(item) < sameRowCutoff) {
+                sameRowSmallItems.add(item)
+            } else {
+                belowSmallItems.add(item)
+            }
+        }
+
+        val stockRowGap = computeStockRowGap(bigRows, belowSmallItems)
+        val anchorBottom = maxOf(
+            lastBigRow.maxOf { it.bottom },
+            sameRowSmallItems.maxOfOrNull { it.bottom } ?: 0
+        )
+        val targetTop = anchorBottom + stockRowGap
         val reservedSpace = cardHeight + stockRowGap
 
-        var needGridRelayout = false
-        if (smallItems.isNotEmpty()) {
-            val smallRows = groupByTopRow(smallItems)
-            val firstSmallRow = smallRows.firstOrNull().orEmpty().toSet()
-            for (item in smallItems) {
-                val lp = item.layoutParams as? ViewGroup.MarginLayoutParams ?: continue
-                val origTop = origSmallItemTopMargins.getOrPut(item) { lp.topMargin }
-                val wantedTop = if (item in firstSmallRow) origTop + reservedSpace else origTop
-                if (lp.topMargin != wantedTop) {
-                    lp.topMargin = wantedTop
-                    item.layoutParams = lp
-                    needGridRelayout = true
-                }
-            }
+        val firstBelowSmallRow = if (belowSmallItems.isNotEmpty()) {
+            groupByBaseTopRow(belowSmallItems).firstOrNull().orEmpty().toSet()
         } else {
-            val neededPaddingBottom = reservedSpace + stockRowGap
-            if (grid.paddingBottom < neededPaddingBottom) {
-                grid.setPadding(
-                    grid.paddingLeft,
-                    grid.paddingTop,
-                    grid.paddingRight,
-                    neededPaddingBottom
-                )
+            emptySet()
+        }
+
+        var needGridRelayout = false
+        for (item in smallItems) {
+            val lp = item.layoutParams as? ViewGroup.MarginLayoutParams ?: continue
+            val origTop = origSmallItemTopMargins.getOrPut(item) { lp.topMargin }
+            val wantedTop = if (item in firstBelowSmallRow) origTop + reservedSpace else origTop
+            if (lp.topMargin != wantedTop) {
+                lp.topMargin = wantedTop
+                item.layoutParams = lp
                 needGridRelayout = true
             }
+        }
+
+        val basePaddingBottom = origGridPaddingBottom ?: grid.paddingBottom.also {
+            origGridPaddingBottom = it
+        }
+        val wantedPaddingBottom = if (belowSmallItems.isEmpty()) {
+            maxOf(basePaddingBottom, reservedSpace + stockRowGap)
+        } else {
+            basePaddingBottom
+        }
+        if (grid.paddingBottom != wantedPaddingBottom) {
+            grid.setPadding(
+                grid.paddingLeft,
+                grid.paddingTop,
+                grid.paddingRight,
+                wantedPaddingBottom
+            )
+            needGridRelayout = true
         }
         if (needGridRelayout) {
             grid.requestLayout()
@@ -995,13 +1035,19 @@ internal class PanelTheme(
         }
     }
 
-    private fun groupByTopRow(views: List<View>): List<List<View>> {
-        val sorted = views.sortedBy { it.top }
-        val tolerance = context.dp(4)
+    private fun unmarginedTop(view: View): Int {
+        val lp = view.layoutParams as? ViewGroup.MarginLayoutParams
+        return view.top - (lp?.topMargin ?: 0)
+    }
+
+    private fun groupByBaseTopRow(views: List<View>): List<List<View>> {
+        val sorted = views.sortedBy { unmarginedTop(it) }
+        val tolerance = context.dp(6)
         val rows = ArrayList<ArrayList<View>>()
         for (view in sorted) {
+            val baseTop = unmarginedTop(view)
             val last = rows.lastOrNull()
-            if (last == null || view.top > last.first().top + tolerance) {
+            if (last == null || baseTop > unmarginedTop(last.first()) + tolerance) {
                 rows.add(arrayListOf(view))
             } else {
                 last.add(view)
@@ -1010,13 +1056,13 @@ internal class PanelTheme(
         return rows
     }
 
-    private fun computeStockRowGap(bigRows: List<List<View>>, smallItems: List<View>): Int {
+    private fun computeStockRowGap(bigRows: List<List<View>>, belowSmallItems: List<View>): Int {
         val maxReasonableGap = context.dp(32)
         if (bigRows.size >= 2) {
             val gap = bigRows[1].minOf { it.top } - bigRows[0].maxOf { it.bottom }
             if (gap in 1..maxReasonableGap) return gap
         }
-        val smallRows = groupByTopRow(smallItems)
+        val smallRows = groupByBaseTopRow(belowSmallItems)
         if (smallRows.size >= 2) {
             val gap = smallRows[1].minOf { it.top } - smallRows[0].maxOf { it.bottom }
             if (gap in 1..maxReasonableGap) return gap

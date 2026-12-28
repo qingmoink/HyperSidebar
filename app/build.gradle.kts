@@ -20,8 +20,8 @@ android {
         applicationId = "com.qingmoink.hypersidebar"
         minSdk = 31
         targetSdk = 36
-        versionCode = 16
-        versionName = "1.3.1"
+        versionCode = 17
+        versionName = "1.3.2"
     }
 
     compileOptions {
