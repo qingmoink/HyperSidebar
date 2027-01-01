@@ -775,7 +775,7 @@ internal class BypassPowerCardView(
             val shadowC = if (palette.needsContrastShadow) palette.shadowColor else Color.TRANSPARENT
             titleView.setShadowLayer(shadowR, 0f, 1f, shadowC)
             subtitleView.setShadowLayer(shadowR, 0f, 1f, shadowC)
-            plugIcon.setTintColor(if (enabledState) palette.iconActive else palette.iconNormal)
+            plugIcon.setTintColor(palette.iconNormal)
         } else {
             titleView.setTextColor(Color.WHITE)
             subtitleView.setTextColor(Color.argb(145, 255, 255, 255))

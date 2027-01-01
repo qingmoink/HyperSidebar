@@ -135,19 +135,29 @@ import com.qingmoink.hypersidebar.ui.AppThemeMode
 import com.qingmoink.hypersidebar.ui.AppThemePrefs
 import com.qingmoink.hypersidebar.ui.AppLanguage
 import com.qingmoink.hypersidebar.ui.AppLanguagePrefs
+import com.qingmoink.hypersidebar.ui.AppDropdownPreference
 import com.qingmoink.hypersidebar.ui.BarBlurTarget
 import com.qingmoink.hypersidebar.ui.BarMaterialStyle
+import com.qingmoink.hypersidebar.ui.LiquidGlassNavigationBar
 import com.qingmoink.hypersidebar.ui.LocalAppEnglish
 import com.qingmoink.hypersidebar.ui.LocalBarBlurEnabled
 import com.qingmoink.hypersidebar.ui.LocalBarMaterialStyle
+import com.qingmoink.hypersidebar.ui.LocalPopupBackdrop
 import com.qingmoink.hypersidebar.ui.NavBarLabelMode
 import com.qingmoink.hypersidebar.ui.NavBarStyle
 import com.qingmoink.hypersidebar.ui.barBackdropSource
 import com.qingmoink.hypersidebar.ui.barBlurModifier
+import com.qingmoink.hypersidebar.ui.glassTouchGlow
 import com.qingmoink.hypersidebar.ui.isBarBlurSupported
+import com.qingmoink.hypersidebar.ui.neutralPassthroughGlassStyle
 import com.qingmoink.hypersidebar.ui.rememberBarBackdrop
-import com.qingmoink.hypersidebar.ui.UpdateCheckResult
-import com.qingmoink.hypersidebar.ui.checkForUpdate
+import com.qingmoink.hypersidebar.ui.softGlassMaterial
+import com.qingmoink.hypersidebar.ui.softGlassStroke
+import com.qingmoink.hypersidebar.ui.UpdateDialogHost
+import com.qingmoink.hypersidebar.ui.UpdateDialogState
+import com.qingmoink.hypersidebar.ui.UpdateManager
+import com.qingmoink.hypersidebar.ui.UpdateUiState
+import com.qingmoink.hypersidebar.ui.rememberUpdateManager
 import com.qingmoink.hypersidebar.ui.localized
 import com.qingmoink.hypersidebar.ui.tr
 import kotlinx.coroutines.Dispatchers
@@ -166,6 +176,13 @@ import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.FloatingNavigationBar
 import top.yukonga.miuix.kmp.basic.FloatingNavigationBarDefaults
 import top.yukonga.miuix.kmp.basic.FloatingNavigationBarItem
+import top.yukonga.miuix.kmp.glass.GlassNavigationBar
+import top.yukonga.miuix.kmp.glass.GlassNavigationBarDefaults
+import top.yukonga.miuix.kmp.glass.GlassNavigationItem
+import top.yukonga.miuix.kmp.material.GlassColorBlendMode
+import top.yukonga.miuix.kmp.material.GlassColorLayer
+import top.yukonga.miuix.kmp.material.GlassEdgeStrokes
+import top.yukonga.miuix.kmp.material.GlassMaterial
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.NavigationBar
@@ -182,23 +199,6 @@ import top.yukonga.miuix.kmp.basic.TabRowWithContour
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Back
-import top.yukonga.miuix.kmp.icon.extended.Cut
-import top.yukonga.miuix.kmp.icon.extended.Delete
-import top.yukonga.miuix.kmp.icon.extended.Folder
-import top.yukonga.miuix.kmp.icon.extended.Home
-import top.yukonga.miuix.kmp.icon.extended.Info
-import top.yukonga.miuix.kmp.icon.extended.Link
-import top.yukonga.miuix.kmp.icon.extended.Lock
-import top.yukonga.miuix.kmp.icon.extended.Messages
-import top.yukonga.miuix.kmp.icon.extended.Mic
-import top.yukonga.miuix.kmp.icon.extended.Phone
-import top.yukonga.miuix.kmp.icon.extended.Photos
-import top.yukonga.miuix.kmp.icon.extended.Refresh
-import top.yukonga.miuix.kmp.icon.extended.Reset
-import top.yukonga.miuix.kmp.icon.extended.ScreenCapture
-import top.yukonga.miuix.kmp.icon.extended.Settings
-import top.yukonga.miuix.kmp.icon.extended.VolumeOff
 import top.yukonga.miuix.kmp.window.WindowDialog
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SliderPreference
@@ -383,6 +383,7 @@ private fun PerfThemeApp(
 ) {
     val context = LocalContext.current
     val controller = remember { AppController(context.applicationContext) }
+    val updateManager = rememberUpdateManager()
     val scope = rememberCoroutineScope()
     var runtimeRefresh by remember { mutableStateOf(0) }
     var pendingKind by remember { mutableStateOf<BackgroundKind?>(null) }
@@ -623,8 +624,17 @@ private fun PerfThemeApp(
     )
     val pagerState = rememberPagerState(pageCount = { 3 })
     var selectedTab by remember { mutableStateOf(0) }
-    LaunchedEffect(pagerState.currentPage) {
-        selectedTab = pagerState.currentPage
+    var programmaticTargetTab by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(pagerState.currentPage, pagerState.isScrollInProgress) {
+        val target = programmaticTargetTab
+        if (target != null) {
+            if (!pagerState.isScrollInProgress || pagerState.currentPage == target) {
+                selectedTab = pagerState.currentPage
+                programmaticTargetTab = null
+            }
+        } else {
+            selectedTab = pagerState.currentPage
+        }
     }
     val pagerSpring = remember {
         spring<Float>(
@@ -691,10 +701,18 @@ private fun PerfThemeApp(
         }
     }
     fun selectPage(index: Int) {
-        if (selectedTab == index) return
+        if (selectedTab == index && programmaticTargetTab == null) return
         selectedTab = index
+        programmaticTargetTab = index
         scope.launch {
-            pagerState.animateScrollToPage(index, animationSpec = pagerSpring)
+            try {
+                pagerState.animateScrollToPage(index, animationSpec = pagerSpring)
+            } finally {
+                if (programmaticTargetTab == index) {
+                    programmaticTargetTab = null
+                    selectedTab = pagerState.currentPage
+                }
+            }
         }
     }
 
@@ -870,44 +888,101 @@ private fun PerfThemeApp(
                     }
                 }
                 NavBarStyle.Floating -> {
-                    FloatingNavigationBar(
-                        modifier = barBlurModifier(
-                            backdrop = bottomBackdrop,
-                            dark = darkUi,
-                            target = BarBlurTarget.FloatingBar
-                        ),
-                        color = if (bottomBackdrop != null) {
-                            Color.Transparent
-                        } else {
-                            MiuixTheme.colorScheme.surfaceContainer
-                        }
-                    ) {
-                        navTabs.forEach { (index, icon, label) ->
-                            when (navBarLabelMode) {
-                                NavBarLabelMode.IconOnly -> {
-                                    FloatingNavigationBarItem(
-                                        selected = selectedTab == index,
-                                        onClick = { selectPage(index) },
-                                        icon = icon,
-                                        label = label
-                                    )
-                                }
-                                NavBarLabelMode.IconAndText -> {
-                                    FloatingNavigationBarIconAndTextItem(
-                                        selected = selectedTab == index,
-                                        onClick = { selectPage(index) },
-                                        icon = icon,
-                                        label = label
-                                    )
-                                }
-                                NavBarLabelMode.TextOnly -> {
-                                    FloatingNavigationBarTextItem(
-                                        selected = selectedTab == index,
-                                        onClick = { selectPage(index) },
-                                        label = label
-                                    )
-                                }
+                    if (navBarLabelMode == NavBarLabelMode.TextOnly) {
+                        FloatingNavigationBar(
+                            modifier = barBlurModifier(
+                                backdrop = bottomBackdrop,
+                                dark = darkUi,
+                                target = BarBlurTarget.FloatingBar
+                            ),
+                            color = if (bottomBackdrop != null) {
+                                Color.Transparent
+                            } else {
+                                MiuixTheme.colorScheme.surfaceContainer
+                            },
+                            showDivider = bottomBackdrop == null
+                        ) {
+                            navTabs.forEach { (index, _, label) ->
+                                FloatingNavigationBarTextItem(
+                                    selected = selectedTab == index,
+                                    onClick = { selectPage(index) },
+                                    label = label
+                                )
                             }
+                        }
+                    } else {
+                        val glassItems = remember(navTabs, navBarLabelMode) {
+                            navTabs.map { (_, icon, label) ->
+                                GlassNavigationItem(
+                                    icon = icon,
+                                    label = if (navBarLabelMode == NavBarLabelMode.IconAndText) label else null,
+                                    contentDescription = label
+                                )
+                            }
+                        }
+                        val isLiquidGlass = bottomBackdrop != null &&
+                            barMaterialStyle == BarMaterialStyle.LiquidGlass
+                        val isSoftGlass = bottomBackdrop != null &&
+                            barMaterialStyle == BarMaterialStyle.SoftGlass
+                        if (isLiquidGlass) {
+                            LiquidGlassNavigationBar(
+                                items = glassItems,
+                                selectedIndex = selectedTab,
+                                onSelect = { index -> selectPage(index) },
+                                backdrop = bottomBackdrop,
+                                dark = darkUi,
+                                selectedColor = MiuixTheme.colorScheme.primary,
+                                unselectedColor = MiuixTheme.colorScheme.onSurface.copy(
+                                    alpha = if (darkUi) 0.84f else 0.90f
+                                ),
+                                capsuleMaxWidth = GlassNavigationBarDefaults.maxWidth(navTabs.size)
+                            )
+                        } else {
+                        val surfaceContainer = MiuixTheme.colorScheme.surfaceContainer
+                        val softNavMat = softGlassMaterial(darkUi)
+                        val softNavStroke = softGlassStroke(darkUi)
+                        val navBarMaterial = if (isSoftGlass) {
+                            softNavMat
+                        } else {
+                            remember(darkUi, surfaceContainer) {
+                                GlassMaterial(
+                                    blurRadius = 28.dp,
+                                    first = GlassColorLayer(
+                                        color = surfaceContainer.copy(alpha = if (darkUi) 0.76f else 0.88f),
+                                        mode = GlassColorBlendMode.SrcOver
+                                    )
+                                )
+                            }
+                        }
+                        val navBarStroke = if (isSoftGlass) {
+                            softNavStroke
+                        } else {
+                            null
+                        }
+                        GlassNavigationBar(
+                            items = glassItems,
+                            selectedIndex = selectedTab,
+                            onSelect = { index -> selectPage(index) },
+                            backdrop = bottomBackdrop,
+                            style = neutralPassthroughGlassStyle,
+                            material = navBarMaterial,
+                            stroke = navBarStroke,
+                            indicatorColor = if (darkUi) {
+                                Color.White.copy(alpha = if (isSoftGlass) 0.16f else 0.11f)
+                            } else {
+                                Color.Black.copy(alpha = if (isSoftGlass) 0.10f else 0.085f)
+                            },
+                            indicatorPressedColor = if (darkUi) {
+                                Color.White.copy(alpha = 0.26f)
+                            } else {
+                                Color.Black.copy(alpha = 0.16f)
+                            },
+                            selectedColor = MiuixTheme.colorScheme.primary,
+                            unselectedColor = MiuixTheme.colorScheme.onSurface.copy(
+                                alpha = if (darkUi) 0.84f else 0.88f
+                            ),
+                            capsuleMaxWidth = GlassNavigationBarDefaults.maxWidth(navTabs.size)
+                        )
                         }
                     }
                 }
@@ -915,11 +990,13 @@ private fun PerfThemeApp(
         }
     ) { outerPadding ->
         val bottomPadding = outerPadding.calculateBottomPadding()
+        CompositionLocalProvider(LocalPopupBackdrop provides bottomBackdrop) {
         HorizontalPager(
             state = pagerState,
             modifier = Modifier
                 .fillMaxSize()
                 .barBackdropSource(bottomBackdrop),
+            beyondViewportPageCount = 2,
             flingBehavior = pagerFlingBehavior,
             overscrollEffect = null
         ) { page ->
@@ -978,10 +1055,12 @@ private fun PerfThemeApp(
                         cardColors = cardColors,
                         contentPadding = padding,
                         scrollBehavior = behavior,
+                        updateManager = updateManager,
                         onOpenLicenses = { activeSubPage = SubPage.License }
                     )
                 }
             }
+        }
         }
     }
             }
@@ -1169,6 +1248,9 @@ private fun PerfThemeApp(
                     ) {
                         add("Joyose" to ThemeEntry.JOYOSE_PACKAGE)
                     }
+                    if (controller.phoneScopeEnabled) {
+                        add(tr("电话服务", "Phone Services") to ThemeEntry.PHONE_PACKAGE)
+                    }
                 }
                 Column(modifier = Modifier.fillMaxWidth()) {
                     restartTargets.forEach { (appName, pkgName) ->
@@ -1227,6 +1309,8 @@ private fun PerfThemeApp(
             RestartDialogState.Hidden -> Unit
         }
     }
+
+    UpdateDialogHost(updateManager)
 }
 
 private enum class RestartDialogState {
@@ -1241,15 +1325,6 @@ private enum class RuntimeIcon {
     Check,
     CircleExclamation,
     WarningTriangle
-}
-
-private sealed class UpdateUiState {
-    object Idle : UpdateUiState()
-    object Checking : UpdateUiState()
-    object UpToDate : UpdateUiState()
-    object NoRelease : UpdateUiState()
-    object Failed : UpdateUiState()
-    data class Available(val version: String, val releaseUrl: String) : UpdateUiState()
 }
 
 @Composable
@@ -1299,9 +1374,9 @@ private fun FloatingNavigationBarIconAndTextItem(
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val alpha = when {
-        selected && pressed -> FloatingNavigationBarDefaults.SelectedPressedAlpha
+        selected && pressed -> 0.5f
         selected -> 1f
-        pressed -> FloatingNavigationBarDefaults.UnselectedPressedAlpha
+        pressed -> FloatingNavigationBarDefaults.UnselectedAlpha * 0.65f
         else -> FloatingNavigationBarDefaults.UnselectedAlpha
     }
     val tint = MiuixTheme.colorScheme.onSurfaceContainer.copy(alpha = alpha)
@@ -1343,9 +1418,9 @@ private fun FloatingNavigationBarTextItem(
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val alpha = when {
-        selected && pressed -> FloatingNavigationBarDefaults.SelectedPressedAlpha
+        selected && pressed -> 0.5f
         selected -> 1f
-        pressed -> FloatingNavigationBarDefaults.UnselectedPressedAlpha
+        pressed -> FloatingNavigationBarDefaults.UnselectedAlpha * 0.65f
         else -> FloatingNavigationBarDefaults.UnselectedAlpha
     }
     Box(
@@ -1697,6 +1772,7 @@ private fun DeviceInfoCard(
     val selectedScopes = buildList {
         if (runtime.scopeEnabled) add(tr("手机管家", "Security Center"))
         if (runtime.joyoseScopeEnabled) add("Joyose")
+        if (runtime.phoneScopeEnabled) add(tr("电话服务", "Phone Services"))
         if (runtime.systemScopeEnabled) add(tr("系统框架", "System Framework"))
     }
     val scope = when {
@@ -1904,7 +1980,7 @@ private fun SettingsPage(
                     insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
                 )
                 Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
-                    WindowDropdownPreference(
+                    AppDropdownPreference(
                         title = tr("主题模式", "Theme mode"),
                         summary = themeMode.label(english),
                         items = AppThemeMode.entries.map { it.label(english) },
@@ -1913,7 +1989,7 @@ private fun SettingsPage(
                             onThemeModeChange(AppThemeMode.entries[index])
                         }
                     )
-                    WindowDropdownPreference(
+                    AppDropdownPreference(
                         title = tr("底部导航栏样式", "Bottom navigation bar style"),
                         summary = navBarStyle.label(english),
                         items = NavBarStyle.entries.map { it.label(english) },
@@ -1922,7 +1998,7 @@ private fun SettingsPage(
                             onNavBarStyleChange(NavBarStyle.entries[index])
                         }
                     )
-                    WindowDropdownPreference(
+                    AppDropdownPreference(
                         title = tr("底部导航栏标签显示方式", "Bottom bar label display"),
                         summary = navBarLabelMode.label(english),
                         items = NavBarLabelMode.entries.map { it.label(english) },
@@ -1942,7 +2018,7 @@ private fun SettingsPage(
                         },
                         enabled = blurSupported
                     )
-                    WindowDropdownPreference(
+                    AppDropdownPreference(
                         title = tr("材质风格", "Material style"),
                         summary = barMaterialStyle.label(english),
                         items = BarMaterialStyle.entries.map { it.label(english) },
@@ -1969,7 +2045,7 @@ private fun SettingsPage(
                     insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
                 )
                 Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
-                    WindowDropdownPreference(
+                    AppDropdownPreference(
                         title = tr("应用语言", "App language"),
                         summary = language.label(english),
                         items = AppLanguage.entries.map { it.label(english) },
@@ -1986,7 +2062,7 @@ private fun SettingsPage(
                     insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
                 )
                 Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
-                    WindowDropdownPreference(
+                    AppDropdownPreference(
                         title = tr("日志输出等级", "Log output level"),
                         summary = logLevelLabel(controller.logOutputLevel, english),
                         items = LogOutputLevel.entries.map { logLevelLabel(it, english) },
@@ -2128,6 +2204,7 @@ private fun CustomizationPage(
             overscrollEffect = null
         ) {
             item {
+                CompositionLocalProvider(LocalPopupBackdrop provides topBackdrop) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2138,7 +2215,7 @@ private fun CustomizationPage(
                         insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
                     )
                     Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
-                        WindowDropdownPreference(
+                        AppDropdownPreference(
                             title = tr("1 分钟曲线内容", "1-minute curve metric"),
                             summary = chartMetricLabel(controller.chartMetric, english),
                             items = ChartMetric.entries.map { chartMetricLabel(it, english) },
@@ -2168,6 +2245,64 @@ private fun CustomizationPage(
                             title = tr("显示数据", "Display metrics"),
                             summary = metricsSummary,
                             onClick = onOpenMetricsSettings,
+                            enabled = canEdit
+                        )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    SmallTitle(
+                        text = tr("面板布局", "Panel layout"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        val materialItems = listOf(
+                            tr("轻透磨砂", "Light frosted"),
+                            tr("柔光玻璃", "Soft glass"),
+                            tr("液态玻璃", "Liquid glass")
+                        )
+                        val materialIndex = SidebarMaterialStyle.entries
+                            .indexOf(controller.sidebarMaterial)
+                            .coerceAtLeast(0)
+                        SwitchPreference(
+                            checked = controller.hideGameHeader,
+                            onCheckedChange = { controller.updateHideGameHeader(it) },
+                            title = tr("隐藏顶部标签栏", "Hide top tab bar"),
+                            summary = tr(
+                                "移除「游戏工具 / 游戏中心」顶栏",
+                                "Remove the Gaming Tools / Games header bar"
+                            ),
+                            enabled = canEdit
+                        )
+                        AppDropdownPreference(
+                            title = tr("侧边栏材质", "Sidebar material"),
+                            summary = materialItems[materialIndex],
+                            items = materialItems,
+                            selectedIndex = materialIndex,
+                            onSelectedIndexChange = { index ->
+                                SidebarMaterialStyle.entries.getOrNull(index)?.let {
+                                    controller.updateSidebarMaterial(it)
+                                }
+                            },
+                            enabled = canEdit
+                        )
+                        SwitchPreference(
+                            checked = controller.fullDockCapsule,
+                            onCheckedChange = { controller.updateFullDockCapsule(it) },
+                            title = tr("快捷栏完整胶囊圆角", "Full capsule dock corners"),
+                            summary = tr(
+                                "将快捷栏改为圆角胶囊外观",
+                                "Give the dock strip a rounded capsule look"
+                            ),
+                            enabled = canEdit
+                        )
+                        SwitchPreference(
+                            checked = controller.landscapeTwoColDock,
+                            onCheckedChange = { controller.updateLandscapeTwoColDock(it) },
+                            title = tr("横屏双排侧边栏", "Landscape 2-column sidebar"),
+                            summary = tr(
+                                "横屏时将快捷应用侧边栏切换为双列排布",
+                                "Switch the quick-launch sidebar to two columns in landscape"
+                            ),
                             enabled = canEdit
                         )
                     }
@@ -2284,6 +2419,10 @@ private fun CustomizationPage(
                         controller.chartMetric != ChartMetric.DEFAULT ||
                             controller.detailedCoreUsage ||
                             controller.visibleMetrics != SidebarMetric.DEFAULT_ENABLED ||
+                            controller.hideGameHeader ||
+                            controller.sidebarMaterial != SidebarMaterialStyle.DEFAULT ||
+                            controller.fullDockCapsule ||
+                            controller.landscapeTwoColDock ||
                             controller.hasAnyCustomBackgroundChanges() ||
                             controller.hasAnyCustomStyleChanges()
                         )
@@ -2313,6 +2452,7 @@ private fun CustomizationPage(
                         )
                     }
                     Spacer(Modifier.height(24.dp))
+                }
                 }
             }
         }
@@ -2379,6 +2519,11 @@ private fun exclusiveFeatureTitle(feature: ExclusiveFeature, english: Boolean): 
     } else {
         "解锁骁龙 GPU AI 插帧 (GFRC)"
     }
+    ExclusiveFeature.GAME_NO_CLOUD_FPS_LIMIT -> if (english) {
+        "Block Joyose cloud FPS limit"
+    } else {
+        "屏蔽云控降帧"
+    }
     ExclusiveFeature.GAME_GYRO_BOOST -> if (english) "Gyroscope boost" else "陀螺仪加速"
     ExclusiveFeature.GAME_HDR -> if (english) {
         "Unlock display style & Game HDR"
@@ -2386,9 +2531,7 @@ private fun exclusiveFeatureTitle(feature: ExclusiveFeature, english: Boolean): 
         "解锁画面风格游戏HDR"
     }
     ExclusiveFeature.GAME_WILD_BOOST -> if (english) "Wild Boost" else "狂暴引擎"
-    ExclusiveFeature.GAME_DYNAMIC_PERFORMANCE -> if (english) "Dynamic performance" else "动态性能"
     ExclusiveFeature.GAME_HANGUP -> if (english) "Screen-off gaming" else "息屏挂机"
-    ExclusiveFeature.GAME_AUTO_BRIGHTNESS_OPT -> if (english) "Auto-brightness protection" else "自动亮度保护"
     ExclusiveFeature.GAME_WIFI_LOW_LATENCY -> if (english) "Wi-Fi low latency" else "Wi-Fi 低延迟"
     ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM -> if (english) "Disable secondary SIM" else "屏蔽副卡"
     ExclusiveFeature.VTB_HANGUP -> if (english) "Screen-off playback" else "息屏听剧"
@@ -2439,6 +2582,11 @@ private fun exclusiveFeatureHardwareUnsupportedSummary(
         "Requires Snapdragon 8 Elite/Ultra without discrete display chip and Qualcomm GPP service"
     } else {
         "需要无独显芯片的高通旗舰平台（骁龙 8 至尊版/超级至尊版）及系统 GPP 插帧驱动"
+    }
+    ExclusiveFeature.GAME_NO_CLOUD_FPS_LIMIT -> if (english) {
+        "Joyose service not found on this device"
+    } else {
+        "当前设备未安装 Joyose 服务，不支持"
     }
     ExclusiveFeature.GAME_GYRO_BOOST -> if (english) {
         "No gyroscope sensor detected; hardware not supported"
@@ -2509,6 +2657,11 @@ private fun exclusiveFeatureSummary(feature: ExclusiveFeature, english: Boolean)
     } else {
         "解锁高通 GFRC 硬件级 AI 插帧（适用系统白名单游戏：原神、星铁等），需重启手机管家与 Joyose 生效"
     }
+    ExclusiveFeature.GAME_NO_CLOUD_FPS_LIMIT -> if (english) {
+        "Block Joyose cloud/thermal dynamic FPS throttling & clear limit nodes (enable Joyose in LSPosed)"
+    } else {
+        "拦截 Joyose 云控动态降帧并清空限帧节点，需在 LSPosed 勾选 Joyose 作用域"
+    }
     ExclusiveFeature.GAME_GYRO_BOOST -> if (english) {
         "Unlock high-rate gyroscope boost for supported FPS games (restart scope)"
     } else {
@@ -2524,20 +2677,10 @@ private fun exclusiveFeatureSummary(feature: ExclusiveFeature, english: Boolean)
     } else {
         "解锁狂暴引擎/狂暴模式并解除地区白名单限制，重启作用域后生效"
     }
-    ExclusiveFeature.GAME_DYNAMIC_PERFORMANCE -> if (english) {
-        "Unlock dynamic performance switch in Competition settings (depends on Joyose)"
-    } else {
-        "解锁性能增强页动态性能开关（实际调度取决于系统温控配置），重启作用域后生效"
-    }
     ExclusiveFeature.GAME_HANGUP -> if (english) {
         "Restore screen-off gaming hangup entry in Game Turbo (restart scope to apply)"
     } else {
         "恢复游戏工具箱息屏挂机入口，重启作用域后生效"
-    }
-    ExclusiveFeature.GAME_AUTO_BRIGHTNESS_OPT -> if (english) {
-        "Unlock auto-brightness optimization and idle dimming protection (restart scope)"
-    } else {
-        "解锁自动亮度保护与游戏自动亮度优化开关，重启作用域后生效"
     }
     ExclusiveFeature.GAME_WIFI_LOW_LATENCY -> if (english) {
         "Unlock Wi-Fi low-latency mode and network RPS optimization (restart scope)"
@@ -2545,9 +2688,9 @@ private fun exclusiveFeatureSummary(feature: ExclusiveFeature, english: Boolean)
         "解锁 Wi-Fi 低延迟模式与网络 RPS 调度优化，重启作用域后生效"
     }
     ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM -> if (english) {
-        "Unlock secondary SIM blocking during gameplay (restart scope to apply)"
+        "Disable secondary SIM on mobile data (enable Phone Services in LSPosed; turn off Smart Dual-SIM)"
     } else {
-        "解锁游戏时屏蔽副卡功能开关，重启作用域后生效"
+        "解锁游戏时屏蔽副卡（需在 LSPosed 勾选电话服务作用域，仅移动网络且关闭智能双卡时生效）"
     }
     ExclusiveFeature.VTB_HANGUP -> if (english) {
         "Restore screen-off audio playback in Video Toolbox (restart scope to apply)"
@@ -2630,20 +2773,26 @@ private fun ExclusiveFeatureSwitchItem(
 ) {
     val state = controller.featureState(feature)
     var showRebootHintDialog by remember { mutableStateOf(false) }
+    var showSecondarySimConfirmDialog by remember { mutableStateOf(false) }
     SwitchPreference(
         checked = when (state) {
             FeatureSupportState.NATIVE_SUPPORTED -> true
             FeatureSupportState.HARDWARE_UNSUPPORTED,
-            FeatureSupportState.SUPERSEDED_BY_DUAL_DPU -> false
+            FeatureSupportState.SUPERSEDED_BY_DUAL_DPU,
+            FeatureSupportState.SUPERSEDED_BY_DSDA -> false
             FeatureSupportState.UNLOCKABLE -> controller.isFeatureUnlocked(feature)
         },
         onCheckedChange = { checked ->
-            controller.updateFeatureUnlock(feature, checked)
-            if (checked &&
-                feature == ExclusiveFeature.GAME_AUDIO_WHITELIST &&
-                !controller.systemLoaded
-            ) {
-                showRebootHintDialog = true
+            if (checked && feature == ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM) {
+                showSecondarySimConfirmDialog = true
+            } else {
+                controller.updateFeatureUnlock(feature, checked)
+                if (checked &&
+                    feature == ExclusiveFeature.GAME_AUDIO_WHITELIST &&
+                    !controller.systemLoaded
+                ) {
+                    showRebootHintDialog = true
+                }
             }
         },
         title = exclusiveFeatureTitle(feature, english),
@@ -2656,6 +2805,11 @@ private fun ExclusiveFeatureSwitchItem(
                 tr(
                     "当前设备已由双芯视效提供插帧功能",
                     "Replaced by Dual-Core Visual on this device"
+                )
+            FeatureSupportState.SUPERSEDED_BY_DSDA ->
+                tr(
+                    "设备已支持体验更佳的双卡双通",
+                    "Device already supports Dual-SIM Dual-Active (DSDA)"
                 )
             FeatureSupportState.UNLOCKABLE -> {
                 when (feature) {
@@ -2703,12 +2857,66 @@ private fun ExclusiveFeatureSwitchItem(
                         )
                         else -> exclusiveFeatureSummary(feature, english)
                     }
+                    ExclusiveFeature.GAME_NO_CLOUD_FPS_LIMIT -> when {
+                        controller.joyoseLoaded -> tr(
+                            "Joyose 已就绪，累计已拦截 ${controller.joyoseFpsBlockedCount} 次限帧请求",
+                            "Joyose ready; ${controller.joyoseFpsBlockedCount} FPS-limit requests blocked"
+                        )
+                        controller.joyoseScopeEnabled -> tr(
+                            "请点右上角重启 Joyose 以启用屏蔽云控降帧",
+                            "Tap restart scope for Joyose to activate cloud FPS limit blocking"
+                        )
+                        else -> exclusiveFeatureSummary(feature, english)
+                    }
+                    ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM -> when {
+                        controller.phoneLoaded -> tr(
+                            "电话服务已就绪，移动网络游戏且关闭智能双卡时生效，重启手机管家生效",
+                            "Phone Services ready; active on mobile data with Smart Dual-SIM off, restart Security Center"
+                        )
+                        controller.phoneScopeEnabled -> tr(
+                            "请点右上角重启手机管家与电话服务以启用屏蔽副卡（仅移动网络且关闭智能双卡）",
+                            "Tap restart scope for Security Center & Phone Services to activate (mobile data & Smart Dual-SIM off)"
+                        )
+                        else -> exclusiveFeatureSummary(feature, english)
+                    }
                     else -> exclusiveFeatureSummary(feature, english)
                 }
             }
         },
         enabled = state == FeatureSupportState.UNLOCKABLE && canEdit
     )
+    WindowDialog(
+        show = showSecondarySimConfirmDialog,
+        title = tr("开启屏蔽副卡", "Enable Disable Secondary SIM"),
+        summary = tr(
+            "如果开启，副卡功能将被禁用，在游戏中您可能无法收到来自副卡的短信或电话。",
+            "If enabled, secondary SIM functionality will be disabled during gameplay, and you may not receive SMS or calls from the secondary SIM."
+        ),
+        onDismissRequest = { showSecondarySimConfirmDialog = false }
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Button(
+                onClick = { showSecondarySimConfirmDialog = false },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors()
+            ) {
+                Text(tr("取消", "Cancel"))
+            }
+            Button(
+                onClick = {
+                    showSecondarySimConfirmDialog = false
+                    controller.updateFeatureUnlock(feature, true)
+                },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColorsPrimary()
+            ) {
+                Text(tr("确认开启", "Enable"))
+            }
+        }
+    }
     WindowDialog(
         show = showRebootHintDialog,
         title = tr("需要重启手机生效", "Reboot required"),
@@ -3751,16 +3959,18 @@ private fun BackgroundSettingsPage(
                     }
                     Spacer(Modifier.height(10.dp))
                     Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
-                        WindowDropdownPreference(
-                            title = tr("播放顺序", "Playback order"),
-                            summary = slideshowOrderLabel(activeSlideshowOrder, english),
-                            items = SlideshowOrder.entries.map { slideshowOrderLabel(it, english) },
-                            selectedIndex = SlideshowOrder.entries.indexOf(activeSlideshowOrder),
-                            onSelectedIndexChange = { idx ->
-                                controller.setSlideshowOrder(activeKind, SlideshowOrder.entries[idx])
-                            },
-                            enabled = controlsEnabled
-                        )
+                        CompositionLocalProvider(LocalPopupBackdrop provides topBackdrop) {
+                            AppDropdownPreference(
+                                title = tr("播放顺序", "Playback order"),
+                                summary = slideshowOrderLabel(activeSlideshowOrder, english),
+                                items = SlideshowOrder.entries.map { slideshowOrderLabel(it, english) },
+                                selectedIndex = SlideshowOrder.entries.indexOf(activeSlideshowOrder),
+                                onSelectedIndexChange = { idx ->
+                                    controller.setSlideshowOrder(activeKind, SlideshowOrder.entries[idx])
+                                },
+                                enabled = controlsEnabled
+                            )
+                        }
                     }
                     Spacer(Modifier.height(10.dp))
                     DestructiveClearCard(
@@ -6299,12 +6509,12 @@ private fun AboutPage(
     cardColors: top.yukonga.miuix.kmp.basic.CardColors,
     contentPadding: PaddingValues,
     scrollBehavior: ScrollBehavior,
+    updateManager: UpdateManager,
     onOpenLicenses: () -> Unit
 ) {
     val uriHandler = LocalUriHandler.current
     val copyrightYear = remember { java.time.Year.now().value }
-    val scope = rememberCoroutineScope()
-    var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
+    val updateState = updateManager.uiState
     val updateStatusText = when (val state = updateState) {
         UpdateUiState.Idle -> tr("尚未检查更新", "Not checked yet")
         UpdateUiState.Checking -> tr("正在检查更新…", "Checking for updates…")
@@ -6315,25 +6525,13 @@ private fun AboutPage(
             "Update check failed. Check your network connection."
         )
         is UpdateUiState.Available ->
-            tr("发现新版本 v${state.version}", "New version v${state.version} available")
+            tr("发现新版本 v${state.release.version}", "New version v${state.release.version} available")
     }
     val availableUpdate = updateState as? UpdateUiState.Available
+    val isReadyToInstall = (updateManager.dialogState as? UpdateDialogState.ReadyToInstall)
+        ?.apkFile?.isFile == true
     val requestUpdateCheck: () -> Unit = {
-        if (updateState !is UpdateUiState.Checking) {
-            scope.launch {
-                updateState = UpdateUiState.Checking
-                try {
-                    updateState = when (val result = checkForUpdate(BuildConfig.VERSION_NAME)) {
-                        is UpdateCheckResult.Available ->
-                            UpdateUiState.Available(result.version, result.releaseUrl)
-                        UpdateCheckResult.UpToDate -> UpdateUiState.UpToDate
-                        UpdateCheckResult.NoRelease -> UpdateUiState.NoRelease
-                    }
-                } catch (_: Throwable) {
-                    updateState = UpdateUiState.Failed
-                }
-            }
-        }
+        updateManager.checkFromAboutPage()
     }
     LazyColumn(
         modifier = Modifier
@@ -6492,11 +6690,17 @@ private fun AboutPage(
                 if (availableUpdate != null) {
                     Spacer(Modifier.height(12.dp))
                     Button(
-                        onClick = { uriHandler.openUri(availableUpdate.releaseUrl) },
+                        onClick = { updateManager.openAvailableDialog() },
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.buttonColorsPrimary()
                     ) {
-                        Text(tr("前往下载", "View release"))
+                        Text(
+                            if (isReadyToInstall) {
+                                tr("立即安装 v${availableUpdate.release.version}", "Install v${availableUpdate.release.version}")
+                            } else {
+                                tr("立即更新 v${availableUpdate.release.version}", "Update to v${availableUpdate.release.version}")
+                            }
+                        )
                     }
                 }
             }

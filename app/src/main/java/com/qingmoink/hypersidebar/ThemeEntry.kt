@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import io.github.libxposed.api.XposedInterface
@@ -39,6 +40,8 @@ class ThemeEntry : XposedModule() {
     }
     private val sessions = WeakHashMap<ViewGroup, PanelTheme>()
     private val videoSessions = WeakHashMap<ViewGroup, Boolean>()
+    private val dockSessions = WeakHashMap<ViewGroup, Boolean>()
+    private val turboLayoutsTracked = WeakHashMap<ViewGroup, Boolean>()
     private var remotePrefs: SharedPreferences? = null
     private var prefsListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
     @Volatile
@@ -49,6 +52,14 @@ class ThemeEntry : XposedModule() {
     private var detailedCoreUsage = false
     @Volatile
     private var chartMetric: ChartMetric = ChartMetric.DEFAULT
+    @Volatile
+    private var hideGameHeader: Boolean = false
+    @Volatile
+    private var sidebarMaterial: SidebarMaterialStyle = SidebarMaterialStyle.DEFAULT
+    @Volatile
+    private var fullDockCapsule: Boolean = false
+    @Volatile
+    private var landscapeTwoColDock: Boolean = false
     @Volatile
     private var unlockedFeatures: Set<ExclusiveFeature> = emptySet()
     @Volatile
@@ -72,6 +83,25 @@ class ThemeEntry : XposedModule() {
     private val backgroundGeneration = WeakHashMap<ViewGroup, Int>()
     private val previewCaptureKeys = WeakHashMap<ViewGroup, String>()
     private val activeBgSources = WeakHashMap<ViewGroup, ActiveBgSource>()
+    private val headerLayoutStates = WeakHashMap<ViewGroup, HeaderLayoutState>()
+    private val modeToastAnchorFix = ThreadLocal<ModeToastAnchorFix>()
+
+    private data class ModeToastAnchorFix(
+        val panel: View,
+        val anchor: View?,
+        val deltaY: Int,
+        val overrideY: Int?
+    )
+
+    private data class HeaderLayoutState(
+        val origTitleVisibility: Int,
+        val origDualVisibility: Int,
+        val origSingleVisibility: Int,
+        val origRootTopMargin: Int,
+        val scrollView: ViewGroup?,
+        val origScrollPaddingTop: Int,
+        val origScrollClipToPadding: Boolean
+    )
 
     private data class ActiveBgSource(
         val bitmap: Bitmap?,
@@ -424,6 +454,8 @@ class ThemeEntry : XposedModule() {
     @Volatile
     private var inJoyose = false
     @Volatile
+    private var inPhone = false
+    @Volatile
     private var hostAppContext: Context? = null
     @Volatile
     private var lastSystemPrefsAttemptMs = 0L
@@ -468,6 +500,22 @@ class ThemeEntry : XposedModule() {
                 isUpqEnabled = { isUnlocked(ExclusiveFeature.GAME_UPQ) },
                 isVrsEnabled = { isUnlocked(ExclusiveFeature.GAME_VRS) },
                 isGpuFrcEnabled = { isUnlocked(ExclusiveFeature.GAME_GPU_FRC) }
+            )
+            JoyoseFpsLimitHook.install(
+                xposed = this,
+                classLoader = param.classLoader,
+                apkPath = param.applicationInfo.sourceDir,
+                isEnabled = { isUnlocked(ExclusiveFeature.GAME_NO_CLOUD_FPS_LIMIT) }
+            )
+            return
+        }
+        if (param.packageName == PHONE_PACKAGE) {
+            inPhone = true
+            initRemotePreferences()
+            PhoneSecondarySimHook.install(
+                xposed = this,
+                classLoader = param.classLoader,
+                isEnabled = { isUnlocked(ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM) }
             )
             return
         }
@@ -525,6 +573,11 @@ class ThemeEntry : XposedModule() {
         installFrameRatePointHook(param.classLoader)
         installBypassNotificationStopHook(param.classLoader)
         installVideoToolboxBackgroundHook(param.classLoader)
+        installGlobalSidebarMaterialHook(param.classLoader)
+        LandscapeTwoColDock.install(this, param.classLoader) {
+            themeEnabled && landscapeTwoColDock
+        }
+        installGlassTouchGlowHook()
     }
 
     private fun initRemotePreferences() {
@@ -533,10 +586,16 @@ class ThemeEntry : XposedModule() {
             remotePrefs = prefs
             themeEnabled = prefs.getBoolean(ThemePrefs.KEY_ENABLED, true)
             unlockedFeatures = readUnlockedFeatures(prefs)
-            if (!inSystemServer && !inJoyose) {
+            if (!inSystemServer && !inJoyose && !inPhone) {
                 visibleMetrics = SidebarMetric.parse(prefs.getString(ThemePrefs.KEY_VISIBLE_METRICS, null))
                 detailedCoreUsage = prefs.getBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, false)
                 chartMetric = ChartMetric.parse(prefs.getString(ThemePrefs.KEY_CHART_METRIC, null))
+                hideGameHeader = prefs.getBoolean(ThemePrefs.KEY_HIDE_GAME_HEADER, false)
+                sidebarMaterial = SidebarMaterialStyle.parse(
+                    prefs.getString(ThemePrefs.KEY_SIDEBAR_MATERIAL, null)
+                )
+                fullDockCapsule = prefs.getBoolean(ThemePrefs.KEY_FULL_DOCK_CAPSULE, false)
+                landscapeTwoColDock = prefs.getBoolean(ThemePrefs.KEY_LANDSCAPE_TWO_COL_DOCK, false)
                 ModuleLogger.outputLevel = LogOutputLevel.parse(prefs.getString(ThemePrefs.KEY_LOG_LEVEL, null))
                 FpsRecorder.setActiveChartMetric(null, chartMetric)
             }
@@ -559,10 +618,32 @@ class ThemeEntry : XposedModule() {
                         key == ThemePrefs.KEY_ENABLED ||
                         key == ThemePrefs.KEY_UNLOCK_GAME_UPQ ||
                         key == ThemePrefs.KEY_UNLOCK_GAME_VRS ||
-                        key == ThemePrefs.KEY_UNLOCK_GAME_GPU_FRC
+                        key == ThemePrefs.KEY_UNLOCK_GAME_GPU_FRC ||
+                        key == ThemePrefs.KEY_UNLOCK_GAME_NO_CLOUD_FPS_LIMIT
                     ) {
                         themeEnabled = p.getBoolean(ThemePrefs.KEY_ENABLED, true)
                         unlockedFeatures = readUnlockedFeatures(p)
+                        if (key == null ||
+                            key == ThemePrefs.KEY_ENABLED ||
+                            key == ThemePrefs.KEY_UNLOCK_GAME_NO_CLOUD_FPS_LIMIT
+                        ) {
+                            JoyoseFpsLimitHook.onUnlockStateChanged(
+                                isUnlocked(ExclusiveFeature.GAME_NO_CLOUD_FPS_LIMIT)
+                            )
+                        }
+                    }
+                    return@OnSharedPreferenceChangeListener
+                }
+                if (inPhone) {
+                    if (key == null ||
+                        key == ThemePrefs.KEY_ENABLED ||
+                        key == ThemePrefs.KEY_UNLOCK_GAME_DISABLE_SECONDARY_SIM
+                    ) {
+                        themeEnabled = p.getBoolean(ThemePrefs.KEY_ENABLED, true)
+                        unlockedFeatures = readUnlockedFeatures(p)
+                        PhoneSecondarySimHook.onUnlockStateChanged(
+                            isUnlocked(ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM)
+                        )
                     }
                     return@OnSharedPreferenceChangeListener
                 }
@@ -579,6 +660,21 @@ class ThemeEntry : XposedModule() {
                         chartMetric = ChartMetric.parse(
                             p.getString(ThemePrefs.KEY_CHART_METRIC, null)
                         )
+                        hideGameHeader = p.getBoolean(
+                            ThemePrefs.KEY_HIDE_GAME_HEADER,
+                            false
+                        )
+                        sidebarMaterial = SidebarMaterialStyle.parse(
+                            p.getString(ThemePrefs.KEY_SIDEBAR_MATERIAL, null)
+                        )
+                        fullDockCapsule = p.getBoolean(
+                            ThemePrefs.KEY_FULL_DOCK_CAPSULE,
+                            false
+                        )
+                        landscapeTwoColDock = p.getBoolean(
+                            ThemePrefs.KEY_LANDSCAPE_TWO_COL_DOCK,
+                            false
+                        )
                         unlockedFeatures = readUnlockedFeatures(p)
                         ModuleLogger.outputLevel = LogOutputLevel.parse(
                             p.getString(ThemePrefs.KEY_LOG_LEVEL, null)
@@ -586,6 +682,39 @@ class ThemeEntry : XposedModule() {
                         mainHandler.post {
                             reapplyTheming()
                             reapplyVisibleMetrics()
+                            reapplyGameHeaderVisibility()
+                            reapplySidebarMaterial()
+                            LandscapeTwoColDock.reapplyAllTracked()
+                        }
+                    }
+                    ThemePrefs.KEY_HIDE_GAME_HEADER -> {
+                        hideGameHeader = p.getBoolean(
+                            ThemePrefs.KEY_HIDE_GAME_HEADER,
+                            false
+                        )
+                        mainHandler.post { reapplyGameHeaderVisibility() }
+                    }
+                    ThemePrefs.KEY_SIDEBAR_MATERIAL -> {
+                        sidebarMaterial = SidebarMaterialStyle.parse(
+                            p.getString(ThemePrefs.KEY_SIDEBAR_MATERIAL, null)
+                        )
+                        mainHandler.post { reapplySidebarMaterial() }
+                    }
+                    ThemePrefs.KEY_FULL_DOCK_CAPSULE -> {
+                        fullDockCapsule = p.getBoolean(
+                            ThemePrefs.KEY_FULL_DOCK_CAPSULE,
+                            false
+                        )
+                        mainHandler.post { reapplySidebarMaterial() }
+                    }
+                    ThemePrefs.KEY_LANDSCAPE_TWO_COL_DOCK -> {
+                        landscapeTwoColDock = p.getBoolean(
+                            ThemePrefs.KEY_LANDSCAPE_TWO_COL_DOCK,
+                            false
+                        )
+                        mainHandler.post {
+                            LandscapeTwoColDock.reapplyAllTracked()
+                            reapplySidebarMaterial()
                         }
                     }
                     ThemePrefs.KEY_LOG_LEVEL -> {
@@ -697,8 +826,6 @@ class ThemeEntry : XposedModule() {
                 if (isUnlocked(ExclusiveFeature.GAME_GYRO_BOOST)) true else null
             ThemePrefs.PROP_GAME_HDR_MTK ->
                 if (isUnlocked(ExclusiveFeature.GAME_HDR)) true else null
-            ThemePrefs.PROP_GAME_DYNAMIC_PERFORMANCE ->
-                if (isUnlocked(ExclusiveFeature.GAME_DYNAMIC_PERFORMANCE)) true else null
             ThemePrefs.PROP_GAME_SUPPORT_YSRE ->
                 if (isUnlocked(ExclusiveFeature.GAME_UPQ)) true else null
             ThemePrefs.PROP_GAME_GPP_FRC_SUPPORT ->
@@ -794,9 +921,6 @@ class ThemeEntry : XposedModule() {
                                 if (isUnlocked(ExclusiveFeature.GAME_HDR)) true else null
                             ThemePrefs.FEATURE_GAME_WILD_BOOST ->
                                 if (isUnlocked(ExclusiveFeature.GAME_WILD_BOOST)) true else null
-                            ThemePrefs.FEATURE_GAME_DIM,
-                            ThemePrefs.FEATURE_GAME_AUTO_BRIGHTNESS_OPT ->
-                                if (isUnlocked(ExclusiveFeature.GAME_AUTO_BRIGHTNESS_OPT)) true else null
                             ThemePrefs.FEATURE_GAME_WIFI_LOW_LATENCY,
                             ThemePrefs.FEATURE_GAME_NETWORK_RPS ->
                                 if (isUnlocked(ExclusiveFeature.GAME_WIFI_LOW_LATENCY)) true else null
@@ -1234,12 +1358,200 @@ class ThemeEntry : XposedModule() {
     private fun reapplyTheming() {
         if (!themeEnabled) {
             FpsRecorder.reset(sessions.keys.firstOrNull()?.context)
-            sessions.keys.forEach { SidebarAppearance.clear(it) }
-            videoSessions.keys.forEach { SidebarAppearance.clear(it) }
+            sessions.keys.forEach {
+                SidebarAppearance.clear(it)
+                SidebarMaterial.clear(it)
+                applyGameHeaderVisibility(it)
+            }
+            videoSessions.keys.forEach {
+                SidebarAppearance.clear(it)
+                SidebarMaterial.clear(it)
+            }
             return
         }
-        sessions.keys.forEach { root -> applySidebarBackground(root, SidebarTarget.GAME) }
-        videoSessions.keys.forEach { root -> applySidebarBackground(root, SidebarTarget.VIDEO) }
+        sessions.keys.forEach { root ->
+            applyGameHeaderVisibility(root)
+            applySidebarMaterial(root, SidebarTarget.GAME)
+            applySidebarBackground(root, SidebarTarget.GAME)
+        }
+        videoSessions.keys.forEach { root ->
+            applySidebarMaterial(root, SidebarTarget.VIDEO)
+            applySidebarBackground(root, SidebarTarget.VIDEO)
+        }
+        dockSessions.keys.forEach { dock ->
+            applyDockCapsuleMaterial(dock)
+        }
+    }
+
+    private fun applySidebarMaterial(root: ViewGroup, target: SidebarTarget) {
+        val effectiveStyle = if (themeEnabled) sidebarMaterial else SidebarMaterialStyle.STOCK_FROSTED
+        SidebarMaterial.apply(root, effectiveStyle, target, fullCapsule = themeEnabled && fullDockCapsule)
+    }
+
+    private fun applyDockCapsuleMaterial(dock: ViewGroup) {
+        val effectiveStyle = if (themeEnabled) sidebarMaterial else SidebarMaterialStyle.STOCK_FROSTED
+        SidebarMaterial.applyDockCapsule(dock, effectiveStyle, fullCapsule = themeEnabled && fullDockCapsule)
+    }
+
+    private fun reapplySidebarMaterial() {
+        sessions.keys.forEach { root ->
+            applySidebarMaterial(root, SidebarTarget.GAME)
+            schedulePreviewCapture(root, SidebarTarget.GAME, 350L)
+        }
+        videoSessions.keys.forEach { root ->
+            applySidebarMaterial(root, SidebarTarget.VIDEO)
+            schedulePreviewCapture(root, SidebarTarget.VIDEO, 350L)
+        }
+        dockSessions.keys.forEach { dock ->
+            applyDockCapsuleMaterial(dock)
+        }
+    }
+
+    private fun reapplyGameHeaderVisibility() {
+        sessions.keys.forEach { root ->
+            applyGameHeaderVisibility(root)
+            schedulePreviewCapture(root, SidebarTarget.GAME, 350L)
+        }
+    }
+
+    private fun findHostViewByName(container: ViewGroup, entryName: String): View? {
+        val pkg = container.context.packageName
+        val id = runCatching { container.resources.getIdentifier(entryName, "id", pkg) }.getOrDefault(0)
+        if (id != 0) {
+            container.findViewById<View>(id)?.let { return it }
+        }
+        for (i in 0 until container.childCount) {
+            val child = container.getChildAt(i)
+            val name = runCatching {
+                if (child.id != View.NO_ID) child.resources.getResourceEntryName(child.id) else ""
+            }.getOrDefault("")
+            if (name == entryName) return child
+            if (child is ViewGroup) {
+                findHostViewByName(child, entryName)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun findPrimaryScrollContainer(root: ViewGroup): ViewGroup? {
+        for (i in 0 until root.childCount) {
+            val child = root.getChildAt(i)
+            if (child is ViewGroup) {
+                val cls = child.javaClass.name
+                if (child is android.widget.ScrollView || cls.endsWith("NestedScrollView")) {
+                    return child
+                }
+                findPrimaryScrollContainer(child)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Hides the stock "游戏工具 / 游戏中心" top tab bar (and single-tab title
+     * banner) inside Game Toolbox so only a single unified panel remains,
+     * switching off Game Center cleanly first and restoring original margins
+     * when toggled back off.
+     */
+    private fun applyGameHeaderVisibility(root: ViewGroup) {
+        val mainContainer = root.parent as? ViewGroup ?: return
+        val shouldHide = themeEnabled && hideGameHeader
+        val titleContainer = findHostViewByName(mainContainer, "layout_game_title")
+        val titleDual = findHostViewByName(mainContainer, "layout_game_title_dual")
+        val titleSingle = findHostViewByName(mainContainer, "layout_game_title_single")
+        val titleRadio = findHostViewByName(mainContainer, "game_toolbox_title_radio") as? android.widget.RadioGroup
+        val toolboxTab = findHostViewByName(mainContainer, "title_game_toolbox")
+        val gameCenterView = findHostViewByName(mainContainer, "game_center_container_view")
+
+        if (shouldHide) {
+            if (titleRadio != null && toolboxTab != null &&
+                toolboxTab.id != View.NO_ID &&
+                titleRadio.checkedRadioButtonId != toolboxTab.id
+            ) {
+                runCatching { titleRadio.check(toolboxTab.id) }
+            }
+            val scrollView = findPrimaryScrollContainer(root)
+            val lp = root.layoutParams as? ViewGroup.MarginLayoutParams
+            val saved = headerLayoutStates.getOrPut(root) {
+                HeaderLayoutState(
+                    origTitleVisibility = titleContainer?.visibility ?: View.VISIBLE,
+                    origDualVisibility = titleDual?.visibility ?: View.VISIBLE,
+                    origSingleVisibility = titleSingle?.visibility ?: View.GONE,
+                    origRootTopMargin = lp?.topMargin ?: 0,
+                    scrollView = scrollView,
+                    origScrollPaddingTop = scrollView?.paddingTop ?: 0,
+                    origScrollClipToPadding = scrollView?.clipToPadding ?: true
+                )
+            }
+            if (titleContainer != null) {
+                titleContainer.visibility = View.GONE
+            } else {
+                titleDual?.visibility = View.GONE
+                titleSingle?.visibility = View.GONE
+            }
+            gameCenterView?.visibility = View.GONE
+            if (root.visibility != View.VISIBLE) {
+                root.visibility = View.VISIBLE
+            }
+            val blankTopPx = saved.origRootTopMargin.takeIf { it > 0 }
+                ?: titleContainer?.height?.takeIf { it > 0 }
+                ?: run {
+                    val res = root.resources
+                    val id = res.getIdentifier(
+                        "iv_game_toolbox_main_view_margin_top",
+                        "dimen",
+                        root.context.packageName
+                    )
+                    if (id != 0) res.getDimensionPixelOffset(id)
+                    else (34f * res.displayMetrics.density + 0.5f).toInt()
+                }
+            val targetScroll = saved.scrollView ?: scrollView
+            if (targetScroll != null) {
+                if (lp != null && lp.topMargin != 0) {
+                    lp.topMargin = 0
+                    root.layoutParams = lp
+                }
+                val wantedPadTop = saved.origScrollPaddingTop + blankTopPx
+                if (targetScroll.paddingTop != wantedPadTop || targetScroll.clipToPadding) {
+                    targetScroll.setPadding(
+                        targetScroll.paddingLeft,
+                        wantedPadTop,
+                        targetScroll.paddingRight,
+                        targetScroll.paddingBottom
+                    )
+                    targetScroll.clipToPadding = false
+                }
+            } else if (lp != null && lp.topMargin != blankTopPx) {
+                lp.topMargin = blankTopPx
+                root.layoutParams = lp
+            }
+            root.requestLayout()
+            mainContainer.requestLayout()
+        } else {
+            val saved = headerLayoutStates.remove(root) ?: return
+            if (titleContainer != null) {
+                titleContainer.visibility = saved.origTitleVisibility
+            } else {
+                titleDual?.visibility = saved.origDualVisibility
+                titleSingle?.visibility = saved.origSingleVisibility
+            }
+            val lp = root.layoutParams as? ViewGroup.MarginLayoutParams
+            if (lp != null && lp.topMargin != saved.origRootTopMargin) {
+                lp.topMargin = saved.origRootTopMargin
+                root.layoutParams = lp
+            }
+            saved.scrollView?.let { sv ->
+                sv.setPadding(
+                    sv.paddingLeft,
+                    saved.origScrollPaddingTop,
+                    sv.paddingRight,
+                    sv.paddingBottom
+                )
+                sv.clipToPadding = saved.origScrollClipToPadding
+            }
+            root.requestLayout()
+            mainContainer.requestLayout()
+        }
     }
 
     private fun reapplyBackgrounds() {
@@ -1273,6 +1585,20 @@ class ThemeEntry : XposedModule() {
                 val newMetrics = SidebarMetric.parse(bundle.getString(ThemePrefs.KEY_VISIBLE_METRICS))
                 val newDetailed = bundle.getBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, detailedCoreUsage)
                 val newChart = ChartMetric.parse(bundle.getString(ThemePrefs.KEY_CHART_METRIC))
+                val newHideGameHeader = bundle.getBoolean(ThemePrefs.KEY_HIDE_GAME_HEADER, hideGameHeader)
+                val newMaterial = if (bundle.containsKey(ThemePrefs.KEY_SIDEBAR_MATERIAL)) {
+                    SidebarMaterialStyle.parse(bundle.getString(ThemePrefs.KEY_SIDEBAR_MATERIAL))
+                } else {
+                    sidebarMaterial
+                }
+                val newFullDockCapsule = bundle.getBoolean(
+                    ThemePrefs.KEY_FULL_DOCK_CAPSULE,
+                    fullDockCapsule
+                )
+                val newLandscapeTwoColDock = bundle.getBoolean(
+                    ThemePrefs.KEY_LANDSCAPE_TWO_COL_DOCK,
+                    landscapeTwoColDock
+                )
                 val newLogLevel = LogOutputLevel.parse(bundle.getString(ThemePrefs.KEY_LOG_LEVEL))
                 ModuleLogger.outputLevel = newLogLevel
                 val syncedUnlocks = LinkedHashSet<ExclusiveFeature>()
@@ -1312,7 +1638,12 @@ class ThemeEntry : XposedModule() {
                     liveVideoResumePosition != newVideoResume ||
                     liveBackgroundRevision != newBgRev ||
                     slotsChanged
-                val configChanged = themeEnabled != newEnabled ||
+                val enabledChanged = themeEnabled != newEnabled
+                val headerChanged = hideGameHeader != newHideGameHeader
+                val materialChanged = sidebarMaterial != newMaterial ||
+                    fullDockCapsule != newFullDockCapsule
+                val twoColChanged = landscapeTwoColDock != newLandscapeTwoColDock
+                val configChanged = enabledChanged ||
                     visibleMetrics != newMetrics ||
                     detailedCoreUsage != newDetailed ||
                     chartMetric != newChart
@@ -1321,6 +1652,10 @@ class ThemeEntry : XposedModule() {
                 visibleMetrics = newMetrics
                 detailedCoreUsage = newDetailed
                 chartMetric = newChart
+                hideGameHeader = newHideGameHeader
+                sidebarMaterial = newMaterial
+                fullDockCapsule = newFullDockCapsule
+                landscapeTwoColDock = newLandscapeTwoColDock
                 liveBackgroundEnabled = newBgEnabled
                 liveBackgroundOpacity = newBgOpacity
                 liveBackgroundSyncMode = newSyncMode
@@ -1341,6 +1676,15 @@ class ThemeEntry : XposedModule() {
                     } else {
                         if (configChanged) {
                             reapplyVisibleMetrics()
+                        }
+                        if (headerChanged || enabledChanged || !newEnabled) {
+                            reapplyGameHeaderVisibility()
+                        }
+                        if (twoColChanged || enabledChanged || !newEnabled) {
+                            LandscapeTwoColDock.reapplyAllTracked()
+                        }
+                        if (materialChanged || twoColChanged || enabledChanged || !newEnabled) {
+                            reapplySidebarMaterial()
                         }
                         if (bgChanged || !newEnabled) {
                             reapplyBackgrounds()
@@ -1484,11 +1828,19 @@ class ThemeEntry : XposedModule() {
                         } else {
                             poster
                         }
+                        SidebarMaterial.syncBackgroundRefraction(
+                            root,
+                            if (themeEnabled) sidebarMaterial else SidebarMaterialStyle.STOCK_FROSTED
+                        )
                         applyAppearanceForRoot(root, paletteSource, slot.opacity, isVideo = true)
                     } else {
                         runCatching { videoPfd?.close() }
                         if (stillEnabled && poster != null) {
                             SidebarBackground.apply(root, poster, slot.opacity, cornerRadiusPx)
+                            SidebarMaterial.syncBackgroundRefraction(
+                                root,
+                                if (themeEnabled) sidebarMaterial else SidebarMaterialStyle.STOCK_FROSTED
+                            )
                             applyAppearanceForRoot(root, poster, slot.opacity, isVideo = false)
                         } else {
                             SidebarBackground.clear(root)
@@ -1519,6 +1871,10 @@ class ThemeEntry : XposedModule() {
                     val stillEnabled = themeEnabled && stillBgEnabled
                     if (stillEnabled && bitmap != null) {
                         SidebarBackground.apply(root, bitmap, slot.opacity, cornerRadiusPx)
+                        SidebarMaterial.syncBackgroundRefraction(
+                            root,
+                            if (themeEnabled) sidebarMaterial else SidebarMaterialStyle.STOCK_FROSTED
+                        )
                         applyAppearanceForRoot(root, bitmap, slot.opacity, isVideo = false)
                     } else {
                         SidebarBackground.clear(root)
@@ -1548,6 +1904,10 @@ class ThemeEntry : XposedModule() {
                 val stillEnabled = themeEnabled && stillBgEnabled
                 if (stillEnabled && bitmap != null) {
                     SidebarBackground.apply(root, bitmap, slot.opacity, cornerRadiusPx)
+                    SidebarMaterial.syncBackgroundRefraction(
+                        root,
+                        if (themeEnabled) sidebarMaterial else SidebarMaterialStyle.STOCK_FROSTED
+                    )
                     applyAppearanceForRoot(root, bitmap, slot.opacity, isVideo = false)
                 } else {
                     SidebarBackground.clear(root)
@@ -1659,11 +2019,15 @@ class ThemeEntry : XposedModule() {
 
     /**
      * The host's mode switch starts its own bar pop animation inside
-     * PerformancePanelViewNew.onCheckedChanged. Notify the active theme
-     * synchronously after the original call so our GPU/fan bars start the
-     * same 800ms pop instead of waiting for the 250ms fallback poll.
+     * PerformancePanelViewNew.onCheckedChanged and also anchors the Wild Boost
+     * banner ("狂暴引擎已开启") via getLocationOnScreen() on PerformancePanelViewNew's
+     * parent lane. Because our scrollable console lets that lane scroll upward
+     * inside its ScrollView (and hide-header removes the 34dp title bar), we
+     * compensate the reported screen Y during onCheckedChanged so the banner
+     * always stays aligned to the top edge of the sidebar panel.
      */
     private fun installModeSwitchHook(loader: ClassLoader) {
+        installModeToastLocationHook()
         try {
             val panelClass = Class.forName(PERFORMANCE_PANEL_CLASS, false, loader)
             val method = panelClass.declaredMethods.firstOrNull {
@@ -1679,8 +2043,22 @@ class ThemeEntry : XposedModule() {
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .setId("hgt-perftheme/mode-switch")
                 .intercept(XposedInterface.Hooker { chain ->
-                    val result = chain.proceed()
                     val panel = chain.thisObject as? View
+                    val fix = if (themeEnabled && panel != null) {
+                        computeModeToastAnchorFix(panel)
+                    } else {
+                        null
+                    }
+                    if (fix != null) {
+                        modeToastAnchorFix.set(fix)
+                    }
+                    val result = try {
+                        chain.proceed()
+                    } finally {
+                        if (fix != null) {
+                            modeToastAnchorFix.remove()
+                        }
+                    }
                     if (themeEnabled && panel != null) dispatchModeChanged(panel)
                     result
                 })
@@ -1688,6 +2066,57 @@ class ThemeEntry : XposedModule() {
         } catch (t: Throwable) {
             Log.w(TAG, "failed to install mode-switch hook", t)
         }
+    }
+
+    private fun installModeToastLocationHook() {
+        try {
+            val getLocationOnScreen = View::class.java.getMethod(
+                "getLocationOnScreen",
+                IntArray::class.java
+            )
+            hook(getLocationOnScreen)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .setId("hgt-perftheme/mode-toast-anchor")
+                .intercept(XposedInterface.Hooker { chain ->
+                    val result = chain.proceed()
+                    val fix = modeToastAnchorFix.get() ?: return@Hooker result
+                    val self = chain.thisObject as? View ?: return@Hooker result
+                    if (self === fix.anchor || self === fix.panel) {
+                        val out = chain.getArg(0) as? IntArray
+                        if (out != null && out.size >= 2) {
+                            if (fix.overrideY != null) {
+                                out[1] = fix.overrideY
+                            } else if (fix.deltaY != 0) {
+                                out[1] += fix.deltaY
+                            }
+                        }
+                    }
+                    result
+                })
+        } catch (t: Throwable) {
+            Log.w(TAG, "failed to install mode-toast anchor hook", t)
+        }
+    }
+
+    private fun computeModeToastAnchorFix(panel: View): ModeToastAnchorFix? {
+        val anchor = panel.parent as? View ?: return null
+        var totalScrollY = 0
+        var current: View? = anchor
+        while (current != null) {
+            if (current is ViewGroup && sessions.containsKey(current)) {
+                break
+            }
+            val parentView = current.parent as? View ?: break
+            totalScrollY += parentView.scrollY
+            current = parentView
+        }
+        if (totalScrollY == 0) return null
+        return ModeToastAnchorFix(
+            panel = panel,
+            anchor = anchor,
+            deltaY = totalScrollY,
+            overrideY = null
+        )
     }
 
     private fun dispatchModeChanged(panel: View) {
@@ -1972,6 +2401,8 @@ class ThemeEntry : XposedModule() {
         val existing = sessions[root]
         if (existing != null) {
             existing.updateMetricConfig(visibleMetrics, detailedCoreUsage, chartMetric)
+            applyGameHeaderVisibility(root)
+            applySidebarMaterial(root, SidebarTarget.GAME)
             applySidebarBackground(root, advanceSlide = true)
             syncConfigFromProvider(root.context)
             return
@@ -1980,6 +2411,12 @@ class ThemeEntry : XposedModule() {
             visibleMetrics = SidebarMetric.parse(prefs.getString(ThemePrefs.KEY_VISIBLE_METRICS, null))
             detailedCoreUsage = prefs.getBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, false)
             chartMetric = ChartMetric.parse(prefs.getString(ThemePrefs.KEY_CHART_METRIC, null))
+            hideGameHeader = prefs.getBoolean(ThemePrefs.KEY_HIDE_GAME_HEADER, false)
+            sidebarMaterial = SidebarMaterialStyle.parse(
+                prefs.getString(ThemePrefs.KEY_SIDEBAR_MATERIAL, null)
+            )
+            fullDockCapsule = prefs.getBoolean(ThemePrefs.KEY_FULL_DOCK_CAPSULE, false)
+            landscapeTwoColDock = prefs.getBoolean(ThemePrefs.KEY_LANDSCAPE_TWO_COL_DOCK, false)
         }
         FpsRecorder.setActiveChartMetric(root.context, chartMetric)
         val session = PanelTheme(
@@ -1989,10 +2426,20 @@ class ThemeEntry : XposedModule() {
             initialChartMetric = chartMetric,
             onAttachSync = {
                 syncConfigFromProvider(root.context)
+                applyGameHeaderVisibility(root)
+                applySidebarMaterial(root, SidebarTarget.GAME)
+                root.post { applySidebarMaterial(root, SidebarTarget.GAME) }
+                root.postDelayed({ applySidebarMaterial(root, SidebarTarget.GAME) }, 140L)
                 applySidebarBackground(root, advanceSlide = true)
             }
         )
         sessions[root] = session
+        applyGameHeaderVisibility(root)
+        applySidebarMaterial(root, SidebarTarget.GAME)
+        root.post {
+            applyGameHeaderVisibility(root)
+            applySidebarMaterial(root, SidebarTarget.GAME)
+        }
         root.addOnAttachStateChangeListener(session)
         if (root.isAttachedToWindow) {
             session.onViewAttachedToWindow(root)
@@ -2029,6 +2476,171 @@ class ThemeEntry : XposedModule() {
                 capturePreviewIfNeeded(root, SidebarTarget.GAME, force = true)
             }
         }, 2600L)
+    }
+
+    private fun installGlassTouchGlowHook() {
+        try {
+            val dispatchTouch = ViewGroup::class.java.getMethod(
+                "dispatchTouchEvent",
+                MotionEvent::class.java
+            )
+            hook(dispatchTouch)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .setId("hgt-perftheme/glass-touch-glow")
+                .intercept(XposedInterface.Hooker { chain ->
+                    val host = chain.thisObject as? ViewGroup
+                    val ev = chain.getArg(0) as? MotionEvent
+                    if (host != null && ev != null && SidebarMaterial.hasTouchGlowHost(host)) {
+                        SidebarMaterial.onHostTouchEvent(host, ev)
+                    }
+                    chain.proceed()
+                })
+        } catch (t: Throwable) {
+            Log.w(TAG, "Glass touch glow hook unavailable", t)
+        }
+    }
+
+    private fun installGlobalSidebarMaterialHook(loader: ClassLoader) {
+        try {
+            val turboClass = Class.forName(TURBO_LAYOUT_CLASS, false, loader)
+            for (ctor in turboClass.declaredConstructors) {
+                ctor.isAccessible = true
+                hook(ctor)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/global-sidebar-ctor-${ctor.parameterCount}")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        val result = chain.proceed()
+                        val layout = chain.thisObject as? ViewGroup
+                        if (layout != null) {
+                            ModuleLogger.bindXposedContext(layout.context)
+                            mainHandler.post { attachGlobalSidebarTracker(layout) }
+                        }
+                        result
+                    })
+            }
+            ModuleLogger.xposed(
+                LogEntryLevel.INFO,
+                "ThemeEntry",
+                "Global Sidebar material hook installed on TurboLayout"
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "Global Sidebar material hook unavailable", t)
+        }
+    }
+
+    private fun attachGlobalSidebarTracker(turboLayout: ViewGroup) {
+        LandscapeTwoColDock.syncTurboLayout(turboLayout)
+        if (turboLayoutsTracked[turboLayout] == true) {
+            scanTurboLayoutForDockCapsule(turboLayout)
+            return
+        }
+        turboLayoutsTracked[turboLayout] = true
+        turboLayout.setOnHierarchyChangeListener(object : ViewGroup.OnHierarchyChangeListener {
+            override fun onChildViewAdded(parent: View?, child: View?) {
+                val vg = child as? ViewGroup ?: return
+                if (isGlobalDockCapsule(vg)) {
+                    LandscapeTwoColDock.applyToDock(vg, turboLayout)
+                    ensureDockCapsuleSession(vg)
+                } else {
+                    vg.post {
+                        if (isGlobalDockCapsule(vg)) {
+                            LandscapeTwoColDock.applyToDock(vg, turboLayout)
+                            ensureDockCapsuleSession(vg)
+                        }
+                    }
+                }
+            }
+
+            override fun onChildViewRemoved(parent: View?, child: View?) = Unit
+        })
+        turboLayout.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                LandscapeTwoColDock.syncTurboLayout(turboLayout)
+                scanTurboLayoutForDockCapsule(turboLayout)
+            }
+
+            override fun onViewDetachedFromWindow(v: View) = Unit
+        })
+        scanTurboLayoutForDockCapsule(turboLayout)
+    }
+
+    private fun scanTurboLayoutForDockCapsule(turboLayout: ViewGroup) {
+        for (i in 0 until turboLayout.childCount) {
+            val child = turboLayout.getChildAt(i) as? ViewGroup ?: continue
+            if (isGlobalDockCapsule(child)) {
+                ensureDockCapsuleSession(child)
+            }
+        }
+    }
+
+    private fun isGlobalDockCapsule(view: ViewGroup): Boolean {
+        val idName = runCatching {
+            if (view.id != View.NO_ID) view.resources.getResourceEntryName(view.id) else ""
+        }.getOrDefault("")
+        if (idName.contains("dock") && !idName.contains("toolbox") && !idName.contains("panel")) {
+            return true
+        }
+        return containsClassByName(view, DOCK_RECYCLER_CLASS, maxDepth = 3)
+    }
+
+    private fun containsClassByName(group: ViewGroup, className: String, maxDepth: Int): Boolean {
+        if (maxDepth <= 0) return false
+        for (i in 0 until group.childCount) {
+            val child = group.getChildAt(i)
+            if (child.javaClass.name == className) return true
+            if (child is ViewGroup && containsClassByName(child, className, maxDepth - 1)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun ensureDockCapsuleSession(dock: ViewGroup) {
+        LandscapeTwoColDock.applyToDock(dock)
+        if (dockSessions[dock] == true) {
+            syncConfigFromProvider(dock.context)
+            applyDockCapsuleMaterial(dock)
+            dock.post {
+                LandscapeTwoColDock.applyToDock(dock)
+                applyDockCapsuleMaterial(dock)
+            }
+            dock.postDelayed({ applyDockCapsuleMaterial(dock) }, 200L)
+            dock.postDelayed({ applyDockCapsuleMaterial(dock) }, 460L)
+            return
+        }
+        dockSessions[dock] = true
+        dock.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                syncConfigFromProvider(dock.context)
+                LandscapeTwoColDock.applyToDock(dock)
+                applyDockCapsuleMaterial(dock)
+                dock.post {
+                    LandscapeTwoColDock.applyToDock(dock)
+                    applyDockCapsuleMaterial(dock)
+                }
+                dock.postDelayed({ applyDockCapsuleMaterial(dock) }, 200L)
+                dock.postDelayed({ applyDockCapsuleMaterial(dock) }, 460L)
+            }
+
+            override fun onViewDetachedFromWindow(v: View) = Unit
+        })
+        // Re-apply immediately whenever TurboLayout's slide-in animation finishes and
+        // calls setFinalNewDockBackground() -> setBackgroundResource(...) or resets outline.
+        dock.viewTreeObserver.addOnPreDrawListener {
+            val effectiveStyle = if (themeEnabled) sidebarMaterial else SidebarMaterialStyle.STOCK_FROSTED
+            val effectiveFullCap = themeEnabled && fullDockCapsule
+            if (dock.isAttachedToWindow &&
+                SidebarMaterial.needsDockReapply(dock, effectiveStyle, effectiveFullCap)
+            ) {
+                applyDockCapsuleMaterial(dock)
+            }
+            true
+        }
+        syncConfigFromProvider(dock.context)
+        applyDockCapsuleMaterial(dock)
+        dock.post { applyDockCapsuleMaterial(dock) }
+        dock.postDelayed({ applyDockCapsuleMaterial(dock) }, 200L)
+        dock.postDelayed({ applyDockCapsuleMaterial(dock) }, 460L)
     }
 
     private fun installVideoToolboxBackgroundHook(loader: ClassLoader) {
@@ -2071,6 +2683,7 @@ class ThemeEntry : XposedModule() {
     private fun ensureVideoToolboxSession(detailView: View) {
         val root = resolveVideoToolboxRoot(detailView) ?: return
         if (videoSessions[root] == true) {
+            applySidebarMaterial(root, SidebarTarget.VIDEO)
             applySidebarBackground(root, SidebarTarget.VIDEO, advanceSlide = true)
             syncConfigFromProvider(root.context)
             return
@@ -2080,6 +2693,8 @@ class ThemeEntry : XposedModule() {
             override fun onViewAttachedToWindow(v: View) {
                 val vg = v as? ViewGroup ?: return
                 syncConfigFromProvider(vg.context)
+                applySidebarMaterial(vg, SidebarTarget.VIDEO)
+                vg.post { applySidebarMaterial(vg, SidebarTarget.VIDEO) }
                 applySidebarBackground(vg, SidebarTarget.VIDEO, advanceSlide = true)
                 schedulePreviewCapture(vg, SidebarTarget.VIDEO, 700L)
             }
@@ -2100,7 +2715,13 @@ class ThemeEntry : XposedModule() {
             }
         }
         syncConfigFromProvider(root.context)
-        applySidebarBackground(root, SidebarTarget.VIDEO, advanceSlide = !root.isAttachedToWindow)
+        applySidebarMaterial(root, SidebarTarget.VIDEO)
+        root.post { applySidebarMaterial(root, SidebarTarget.VIDEO) }
+        // DetailSettingsLayout.onFinishInflate posts ensureVideoToolboxSession; by the time
+        // this runs, VideoBoxView has usually already attached root to WindowManager so
+        // onViewAttachedToWindow will not fire for this open. Always pass advanceSlide = true
+        // here (pickSlideshowImageId's 400ms debounce prevents double-advance if attach fires after).
+        applySidebarBackground(root, SidebarTarget.VIDEO, advanceSlide = true)
         schedulePreviewCapture(root, SidebarTarget.VIDEO, 800L)
         root.postDelayed({
             if (root.isAttachedToWindow && root.width > 0 && root.height > 0) {
@@ -2137,7 +2758,9 @@ class ThemeEntry : XposedModule() {
         ) "landscape" else "portrait"
         val orientation = if (target == SidebarTarget.VIDEO) "video_$orientBase" else orientBase
         val density = root.resources.displayMetrics.density
-        val key = "$orientation-${captureView.width}x${captureView.height}-$density"
+        val headerTag = if (target == SidebarTarget.GAME && themeEnabled && hideGameHeader) "nohdr" else "hdr"
+        val matTag = if (themeEnabled) sidebarMaterial.key else SidebarMaterialStyle.DEFAULT.key
+        val key = "$orientation-${captureView.width}x${captureView.height}-$density-$headerTag-$matTag"
         if (!force && previewCaptureKeys[root] == key) return
 
         val scale = minOf(1f, 2400f / maxOf(captureView.width, captureView.height))
@@ -2225,8 +2848,11 @@ class ThemeEntry : XposedModule() {
         const val TAG = "HGT-PerfTheme"
         const val TARGET_PACKAGE = "com.miui.securitycenter"
         const val JOYOSE_PACKAGE = "com.xiaomi.joyose"
+        const val PHONE_PACKAGE = "com.android.phone"
         const val DOCK_TYPE_GAME = 1
         const val CONTENT_CLASS = "com.miui.gamebooster.windowmanager.newbox.GameToolboxMainView"
+        const val TURBO_LAYOUT_CLASS = "com.miui.gamebooster.windowmanager.newbox.TurboLayout"
+        const val DOCK_RECYCLER_CLASS = "com.miui.dock.base.FadingEdgeRecyclerView"
         const val VIDEO_DETAIL_CLASS = "com.miui.gamebooster.videobox.view.DetailSettingsLayout"
         const val PERFORMANCE_PANEL_CLASS =
             "com.miui.gamebooster.windowmanager.newbox.newpanel.PerformancePanelViewNew"

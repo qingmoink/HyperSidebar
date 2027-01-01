@@ -132,6 +132,20 @@ internal enum class SidebarStyleMode(val key: String) {
     }
 }
 
+internal enum class SidebarMaterialStyle(val key: String) {
+    STOCK_FROSTED("stock_frosted"),
+    SOFT_GLASS("soft_glass"),
+    LIQUID_GLASS("liquid_glass");
+
+    companion object {
+        val DEFAULT: SidebarMaterialStyle = STOCK_FROSTED
+
+        fun parse(raw: String?): SidebarMaterialStyle {
+            return entries.firstOrNull { it.key == raw?.trim() } ?: DEFAULT
+        }
+    }
+}
+
 internal data class VideoCropRect(
     val left: Float,
     val top: Float,
@@ -209,7 +223,8 @@ internal enum class FeatureSupportState(val code: Int) {
     UNLOCKABLE(0),
     NATIVE_SUPPORTED(1),
     HARDWARE_UNSUPPORTED(2),
-    SUPERSEDED_BY_DUAL_DPU(3);
+    SUPERSEDED_BY_DUAL_DPU(3),
+    SUPERSEDED_BY_DSDA(4);
 
     companion object {
         fun fromCode(code: Int): FeatureSupportState =
@@ -228,12 +243,11 @@ internal enum class ExclusiveFeature(
     GAME_UPQ(ThemePrefs.KEY_UNLOCK_GAME_UPQ, FeatureCategory.GAME_TOOLBOX),
     GAME_VRS(ThemePrefs.KEY_UNLOCK_GAME_VRS, FeatureCategory.GAME_TOOLBOX),
     GAME_GPU_FRC(ThemePrefs.KEY_UNLOCK_GAME_GPU_FRC, FeatureCategory.GAME_TOOLBOX),
+    GAME_NO_CLOUD_FPS_LIMIT(ThemePrefs.KEY_UNLOCK_GAME_NO_CLOUD_FPS_LIMIT, FeatureCategory.GAME_TOOLBOX),
     GAME_GYRO_BOOST(ThemePrefs.KEY_UNLOCK_GAME_GYRO_BOOST, FeatureCategory.GAME_TOOLBOX),
     GAME_HDR(ThemePrefs.KEY_UNLOCK_GAME_HDR, FeatureCategory.GAME_TOOLBOX),
     GAME_WILD_BOOST(ThemePrefs.KEY_UNLOCK_GAME_WILD_BOOST, FeatureCategory.GAME_TOOLBOX),
-    GAME_DYNAMIC_PERFORMANCE(ThemePrefs.KEY_UNLOCK_GAME_DYNAMIC_PERFORMANCE, FeatureCategory.GAME_TOOLBOX),
     GAME_HANGUP(ThemePrefs.KEY_UNLOCK_GAME_HANGUP, FeatureCategory.GAME_TOOLBOX),
-    GAME_AUTO_BRIGHTNESS_OPT(ThemePrefs.KEY_UNLOCK_GAME_AUTO_BRIGHTNESS_OPT, FeatureCategory.GAME_TOOLBOX),
     GAME_WIFI_LOW_LATENCY(ThemePrefs.KEY_UNLOCK_GAME_WIFI_LOW_LATENCY, FeatureCategory.GAME_TOOLBOX),
     GAME_DISABLE_SECONDARY_SIM(ThemePrefs.KEY_UNLOCK_GAME_DISABLE_SECONDARY_SIM, FeatureCategory.GAME_TOOLBOX),
 
@@ -331,6 +345,10 @@ internal object ThemePrefs {
     const val KEY_VISIBLE_METRICS = "visible_metrics"
     const val KEY_DETAILED_CORE_USAGE = "detailed_core_usage"
     const val KEY_CHART_METRIC = "chart_metric"
+    const val KEY_HIDE_GAME_HEADER = "hide_game_header"
+    const val KEY_SIDEBAR_MATERIAL = "sidebar_material"
+    const val KEY_FULL_DOCK_CAPSULE = "full_dock_capsule"
+    const val KEY_LANDSCAPE_TWO_COL_DOCK = "landscape_two_col_dock"
     const val KEY_LOG_LEVEL = "log_level"
 
     // Sidebar text, icon color & custom font settings
@@ -360,12 +378,11 @@ internal object ThemePrefs {
     const val KEY_UNLOCK_GAME_UPQ = "unlock_game_upq"
     const val KEY_UNLOCK_GAME_VRS = "unlock_game_vrs"
     const val KEY_UNLOCK_GAME_GPU_FRC = "unlock_game_gpu_frc"
+    const val KEY_UNLOCK_GAME_NO_CLOUD_FPS_LIMIT = "unlock_game_no_cloud_fps_limit"
     const val KEY_UNLOCK_GAME_GYRO_BOOST = "unlock_game_gyro_boost"
     const val KEY_UNLOCK_GAME_HDR = "unlock_game_hdr"
     const val KEY_UNLOCK_GAME_WILD_BOOST = "unlock_game_wild_boost"
-    const val KEY_UNLOCK_GAME_DYNAMIC_PERFORMANCE = "unlock_game_dynamic_performance"
     const val KEY_UNLOCK_GAME_HANGUP = "unlock_game_hangup"
-    const val KEY_UNLOCK_GAME_AUTO_BRIGHTNESS_OPT = "unlock_game_auto_brightness_opt"
     const val KEY_UNLOCK_GAME_WIFI_LOW_LATENCY = "unlock_game_wifi_low_latency"
     const val KEY_UNLOCK_GAME_DISABLE_SECONDARY_SIM = "unlock_game_disable_secondary_sim"
 
@@ -394,8 +411,6 @@ internal object ThemePrefs {
     const val FEATURE_GAME_DISPLAY_HDR = "support_displayfeature_gamemode_HDR"
     const val FEATURE_GAME_WILD_BOOST = "support_wild_boost"
     const val FEATURE_WILD_BOOST_REGION_WHITELIST = "wild_boost_region_white_list"
-    const val FEATURE_GAME_DIM = "support_game_dim"
-    const val FEATURE_GAME_AUTO_BRIGHTNESS_OPT = "support_autobrightness_optimize"
     const val FEATURE_GAME_WIFI_LOW_LATENCY = "support_wifi_low_latency_mode"
     const val FEATURE_GAME_NETWORK_RPS = "support_network_rps_mode"
     const val FEATURE_GAME_DISABLE_NDDS_SIM = "support_disable_ndds_sim"
@@ -411,7 +426,6 @@ internal object ThemePrefs {
     // Game / Video / Audio SystemProperties keys
     const val PROP_GAME_GYRO_BOOST = "ro.miui.support.gyroboost"
     const val PROP_GAME_HDR_MTK = "ro.vendor.pq.disp_game_HDR_support"
-    const val PROP_GAME_DYNAMIC_PERFORMANCE = "persist.sys.smartop.support_dynamic_performance"
     const val PROP_GAME_SUPPORT_YSRE = "persist.sys.smartop.support_ysre"
     const val PROP_GAME_GPP_FRC_SUPPORT = "ro.vendor.gpp.frc.support"
     const val PROP_GAME_GPP_CREATE_EXT = "vendor.gpp.create_frc_extension"
@@ -629,6 +643,13 @@ internal object DeviceFeatureProbe {
                     FeatureSupportState.UNLOCKABLE
                 }
             }
+            ExclusiveFeature.GAME_NO_CLOUD_FPS_LIMIT -> {
+                if (!isPackageInstalled(context, ThemePrefs.PKG_XIAOMI_JOYOSE)) {
+                    FeatureSupportState.HARDWARE_UNSUPPORTED
+                } else {
+                    FeatureSupportState.UNLOCKABLE
+                }
+            }
             ExclusiveFeature.GAME_GYRO_BOOST -> {
                 val nativeSupported = sysPropBool(ThemePrefs.PROP_GAME_GYRO_BOOST)
                 when {
@@ -654,25 +675,9 @@ internal object DeviceFeatureProbe {
                     FeatureSupportState.UNLOCKABLE
                 }
             }
-            ExclusiveFeature.GAME_DYNAMIC_PERFORMANCE -> {
-                if (sysPropBool(ThemePrefs.PROP_GAME_DYNAMIC_PERFORMANCE)) {
-                    FeatureSupportState.NATIVE_SUPPORTED
-                } else {
-                    FeatureSupportState.UNLOCKABLE
-                }
-            }
             ExclusiveFeature.GAME_HANGUP -> {
                 val nativeSupported = !isNativelySupported(ThemePrefs.FEATURE_REMOVE_SCREEN_OFF_HOLD_ON) &&
                     !isInternationalBuild()
-                if (nativeSupported) {
-                    FeatureSupportState.NATIVE_SUPPORTED
-                } else {
-                    FeatureSupportState.UNLOCKABLE
-                }
-            }
-            ExclusiveFeature.GAME_AUTO_BRIGHTNESS_OPT -> {
-                val nativeSupported = isNativelySupported(ThemePrefs.FEATURE_GAME_DIM) &&
-                    isNativelySupported(ThemePrefs.FEATURE_GAME_AUTO_BRIGHTNESS_OPT)
                 if (nativeSupported) {
                     FeatureSupportState.NATIVE_SUPPORTED
                 } else {
@@ -691,10 +696,10 @@ internal object DeviceFeatureProbe {
             ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM -> {
                 val nativeSupported = isNativelySupported(ThemePrefs.FEATURE_GAME_DISABLE_NDDS_SIM) &&
                     !isInternationalBuild()
-                if (nativeSupported) {
-                    FeatureSupportState.NATIVE_SUPPORTED
-                } else {
-                    FeatureSupportState.UNLOCKABLE
+                when {
+                    nativeSupported -> FeatureSupportState.NATIVE_SUPPORTED
+                    isDsdaSupported() -> FeatureSupportState.SUPERSEDED_BY_DSDA
+                    else -> FeatureSupportState.UNLOCKABLE
                 }
             }
             ExclusiveFeature.VTB_HANGUP -> {
@@ -982,6 +987,27 @@ internal object DeviceFeatureProbe {
             return region.isNotEmpty() && regionWhitelist.any { it.equals(region, ignoreCase = true) }
         }
         return isNativelySupported(ThemePrefs.FEATURE_GAME_WILD_BOOST)
+    }
+
+    /**
+     * Checks whether this device supports Dual-SIM Dual-Active (DSDA / 双卡双通)
+     * via Xiaomi's `TelephonyManagerEx.isDsdaSupported()` and modem properties
+     * (`ril.multisim.voice_capability >= 3` or DSDA hardware MBN / config).
+     */
+    fun isDsdaSupported(): Boolean {
+        val tmExSupported = runCatching {
+            val cls = Class.forName("miui.telephony.TelephonyManagerEx")
+            val inst = cls.getMethod("getDefault").invoke(null)
+            cls.getMethod("isDsdaSupported").invoke(inst) as? Boolean
+        }.getOrNull()
+        if (tmExSupported == true) return true
+        val voiceCap = sysProp("ril.multisim.voice_capability")?.trim()?.toIntOrNull() ?: 0
+        if (voiceCap >= 3) return true
+        val mbnHw = sysProp("persist.radio.mbn_hw_sub0").orEmpty()
+        if (mbnHw.contains("DSDA", ignoreCase = true)) return true
+        val multiSimCfg = sysProp("persist.radio.multisim.config").orEmpty()
+        if (multiSimCfg.equals("dsda", ignoreCase = true)) return true
+        return false
     }
 
     private fun featureStringArrayOrNull(featureKey: String): List<String>? {

@@ -33,23 +33,26 @@ An LSPosed module that adds customization features to the **HyperOS game sidebar
   - three modes (`Stock default`, `Auto dynamic colors`, `Custom colors`) for both Game and Video Sidebars;
   - dynamic color extraction computes perceived luminance (accounting for opacity over frosted glass) and extracts a harmonious accent hue, with optional real-time video frame tracking and busy-background contrast shadow boost;
   - supports importing `.ttf` / `.otf` custom fonts with live in-app preview.
+- **Sidebar materials & layout customization**:
+  - switch Game Toolbox, Video Toolbox, and Smart Sidebar surfaces between **Light frosted**, **Soft glass**, and **Liquid glass** with interactive touch-following glow;
+  - customize layout with **Hide top tab bar** (retaining top spacing and fixing mode-switch toast alignment), **Full capsule dock corners**, and **Landscape 2-column dock**.
 - **Exclusive feature unlocks (Game Toolbox & Video Toolbox)**:
-  - automatically probes native support and hardware capabilities so native or unsupported toggles are clearly indicated;
-  - Game Toolbox: Gunsight, Auto-Combo blacklist removal, Game Immersive Audio whitelist (requires System Framework scope), UPQ / VRS / Snapdragon GPU AI FRC (GFRC) (requires Joyose scope), Gyro Boost, Display Style / Game HDR, Wild Boost, Dynamic Performance, Screen-off Hangup, Auto Brightness Optimization, Wi-Fi Low Latency, and Disable Secondary SIM;
+  - automatically probes native support, hardware capabilities, and DSDA (Dual-SIM Dual-Active) support so native or inapplicable toggles are clearly indicated;
+  - Game Toolbox: Gunsight, Auto-Combo blacklist removal, Game Immersive Audio whitelist (requires System Framework scope), UPQ / VRS / Snapdragon GPU AI FRC (GFRC) / **Block Joyose cloud FPS limit (with live blocked-request counter)** (requires Joyose scope), Gyro Boost, Display Style / Game HDR, Wild Boost, Screen-off Hangup, Wi-Fi Low Latency, and **Disable Secondary SIM** (requires Phone Services scope, with confirmation dialog and automatic DSDA detection);
   - Video Toolbox & Audio: Screen-off Playback, Display Style & Full Display Style, Theatre Mode, Dual-Core Visual, MEMC, AI Super-Resolution, AI Picture Enhancement, Dolby Vision, Dolby Atmos, Xiaomi Immersive Sound, Head Tracking & whitelist, and 3D Surround / Vocal Enhancement.
 - **Miuix UI & Appearance customization**:
   - home status card and device information;
-  - "Customization" sub-menu organizing curve chart, display metrics, custom background, and reset controls with instant live config sync;
-  - "Appearance" section featuring theme modes (Follow system / Light / Dark), bottom navigation bar style (Standard / Floating), bottom bar label display (Icon and text / Icon only / Text only), real-time top & bottom bar blur (Android 13+, `Light frosted` and iPhone-style liquid `Soft glass`), and a Predictive back animation toggle;
+  - "Customization" sub-menu organizing curve chart, display metrics, sidebar material & layout, custom background, and reset controls with instant live config sync;
+  - "Appearance" section featuring theme modes (Follow system / Light / Dark), bottom navigation bar style (Standard / Floating), bottom bar label display (Icon and text / Icon only / Text only), unified material styles across bars & dropdown popups (`Light frosted` / `Soft glass` / `Liquid glass`), and a Predictive back animation toggle;
   - app language: Follow system / Simplified Chinese / English.
-- **Restart scope**: restarts the Security Center process via the refresh icon in the top bar; requires root.
-- **GitHub link & update check**: built-in release update check and direct links on the About page.
+- **Restart scope**: selectively restart Security Center / Joyose / Phone Services via the refresh icon in the top bar; requires root.
+- **In-app auto-updater & SHA-256 verification**: silently checks GitHub releases on launch, opens an update dialog with release notes only when a newer version is available, downloads the APK with live progress & speed, verifies the official SHA-256 hash on disk, and launches installation automatically.
 
 ## Requirements
 
 - Android 12+ (API 31+; real-time top/bottom bar blur requires Android 13+)
 - LSPosed with libxposed API 102
-- Scope: `com.miui.securitycenter` (required); optional `System Framework (android)` for Game Audio Whitelist and `Joyose (com.xiaomi.joyose)` for UPQ / VRS / Snapdragon GPU AI FRC
+- Scope: `com.miui.securitycenter` (required); optional `System Framework (android)` for Game Audio Whitelist, `Joyose (com.xiaomi.joyose)` for UPQ / VRS / Snapdragon GPU AI FRC / Cloud FPS Limit Blocker, and `Phone Services (com.android.phone)` for Disable Secondary SIM on non-DSDA devices
 - A modern HyperOS Game Toolbox that supports `GameToolboxMainView.setRootView(...)`
 - Root is only required for the app's "Restart scope" feature; the module itself does not require root
 

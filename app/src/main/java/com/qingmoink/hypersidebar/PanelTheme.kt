@@ -901,16 +901,23 @@ internal class PanelTheme(
         lane.addView(wrapper, gridIndex, gridLpInLane)
         refreshBypassStateAsync(animate = false)
 
+        var skipPreDrawCount = 0
         val layoutListener = ViewTreeObserver.OnPreDrawListener {
-            syncBypassCardGeometry(grid, card)
-            true
+            val relaidOut = syncBypassCardGeometry(grid, card)
+            if (relaidOut && skipPreDrawCount < 3) {
+                skipPreDrawCount++
+                false
+            } else {
+                skipPreDrawCount = 0
+                true
+            }
         }
         grid.viewTreeObserver.addOnPreDrawListener(layoutListener)
         Log.i(ThemeEntry.TAG, "bypass power card installed below network-accelerate row")
     }
 
-    private fun syncBypassCardGeometry(grid: ViewGroup, card: BypassPowerCardView) {
-        if (grid.width <= 0 || grid.childCount < 2) return
+    private fun syncBypassCardGeometry(grid: ViewGroup, card: BypassPowerCardView): Boolean {
+        if (grid.width <= 0 || grid.childCount < 2 || grid.isLayoutRequested) return false
         val visibleChildren = ArrayList<View>(grid.childCount)
         for (i in 0 until grid.childCount) {
             val child = grid.getChildAt(i)
@@ -918,15 +925,15 @@ internal class PanelTheme(
                 visibleChildren.add(child)
             }
         }
-        if (visibleChildren.isEmpty()) return
+        if (visibleChildren.isEmpty()) return false
 
         val bigThreshold = grid.width / 3
         val bigCards = visibleChildren.filter { it.width > bigThreshold }
         val smallItems = visibleChildren.filter { it.width <= bigThreshold }
-        if (bigCards.isEmpty()) return
+        if (bigCards.isEmpty()) return false
 
-        val bigRows = groupByBaseTopRow(bigCards)
-        val lastBigRow = bigRows.lastOrNull() ?: return
+        val bigRows = groupByTopRow(bigCards)
+        val lastBigRow = bigRows.lastOrNull() ?: return false
 
         // Use the last full 2-column big-card row as the reference for width, height, and
         // left/right column metrics so an odd single-card row (e.g. 3 big cards where small
@@ -939,12 +946,12 @@ internal class PanelTheme(
             maxOf(bigCards.maxOf { it.right }, visibleChildren.maxOf { it.right })
         }
         val cardWidth = cardRight - cardLeft
-        if (cardWidth <= 0) return
+        if (cardWidth <= 0) return false
 
         val rawCardHeight = styleRow.minOf { it.height }
         val maxSaneCardHeight = (grid.width * 0.45f).toInt().coerceAtLeast(context.dp(48))
         val cardHeight = rawCardHeight.coerceAtMost(maxSaneCardHeight)
-        if (cardHeight <= 0) return
+        if (cardHeight <= 0) return false
 
         val sortedStyleRow = styleRow.sortedBy { it.left }
         val leftStockCard = sortedStyleRow.first()
@@ -954,21 +961,26 @@ internal class PanelTheme(
         }
 
         // Partition small items into:
-        // 1) sameRowSmallItems: share a GridLayoutManager row with lastBigRow (happens when
-        //    there is an odd number of big cards, e.g. 3 big cards in a 4-column grid).
-        //    NEVER add topMargin to these, otherwise GridLayoutManager stretches the sibling
-        //    big card vertically in an exponential runaway loop!
+        // 1) sameRowSmallItems: share a GridLayoutManager row with an odd single-card
+        //    lastBigRow (e.g. 3 big cards in a 4-column grid). When lastBigRow already has
+        //    2 big cards, no small item can share its row. Use raw item.top (never subtract
+        //    lp.topMargin) so pending/rebound margin changes can never pull a below-row item
+        //    into sameRowSmallItems.
         // 2) belowSmallItems: strictly in rows below lastBigRow.
-        val lastBigRowBaseTop = lastBigRow.minOf { unmarginedTop(it) }
-        val sameRowCutoff = lastBigRowBaseTop + (cardHeight / 2).coerceAtLeast(context.dp(8))
         val sameRowSmallItems = ArrayList<View>()
         val belowSmallItems = ArrayList<View>()
-        for (item in smallItems) {
-            if (unmarginedTop(item) < sameRowCutoff) {
-                sameRowSmallItems.add(item)
-            } else {
-                belowSmallItems.add(item)
+        if (lastBigRow.size < 2) {
+            val lastBigRowTop = lastBigRow.minOf { it.top }
+            val sameRowCutoff = lastBigRowTop + (cardHeight / 2).coerceAtLeast(context.dp(8))
+            for (item in smallItems) {
+                if (item.top < sameRowCutoff) {
+                    sameRowSmallItems.add(item)
+                } else {
+                    belowSmallItems.add(item)
+                }
             }
+        } else {
+            belowSmallItems.addAll(smallItems)
         }
 
         val stockRowGap = computeStockRowGap(bigRows, belowSmallItems)
@@ -979,16 +991,19 @@ internal class PanelTheme(
         val targetTop = anchorBottom + stockRowGap
         val reservedSpace = cardHeight + stockRowGap
 
-        val firstBelowSmallRow = if (belowSmallItems.isNotEmpty()) {
-            groupByBaseTopRow(belowSmallItems).firstOrNull().orEmpty().toSet()
-        } else {
-            emptySet()
-        }
+        val firstBelowSmallRow = findFirstSmallRowByColumn(
+            belowSmallItems = belowSmallItems,
+            anchorBottom = anchorBottom,
+            stockRowGap = stockRowGap,
+            reservedSpace = reservedSpace
+        )
 
         var needGridRelayout = false
         for (item in smallItems) {
             val lp = item.layoutParams as? ViewGroup.MarginLayoutParams ?: continue
-            val origTop = origSmallItemTopMargins.getOrPut(item) { lp.topMargin }
+            val origTop = origSmallItemTopMargins.getOrPut(item) {
+                if (lp.topMargin >= reservedSpace / 2) 0 else lp.topMargin
+            }
             val wantedTop = if (item in firstBelowSmallRow) origTop + reservedSpace else origTop
             if (lp.topMargin != wantedTop) {
                 lp.topMargin = wantedTop
@@ -1018,7 +1033,7 @@ internal class PanelTheme(
             grid.requestLayout()
         }
 
-        val cardLp = card.layoutParams as? FrameLayout.LayoutParams ?: return
+        val cardLp = card.layoutParams as? FrameLayout.LayoutParams ?: return needGridRelayout
         if (card.visibility != View.VISIBLE ||
             cardLp.width != cardWidth ||
             cardLp.height != cardHeight ||
@@ -1033,21 +1048,72 @@ internal class PanelTheme(
             card.visibility = View.VISIBLE
             card.requestLayout()
         }
+        return needGridRelayout
     }
 
-    private fun unmarginedTop(view: View): Int {
-        val lp = view.layoutParams as? ViewGroup.MarginLayoutParams
-        return view.top - (lp?.topMargin ?: 0)
+    private fun hasAppliedReservedMargin(view: View, reservedSpace: Int): Boolean {
+        val lp = view.layoutParams as? ViewGroup.MarginLayoutParams ?: return false
+        val origTop = origSmallItemTopMargins[view] ?: 0
+        return lp.topMargin >= origTop + reservedSpace / 2
     }
 
-    private fun groupByBaseTopRow(views: List<View>): List<List<View>> {
-        val sorted = views.sortedBy { unmarginedTop(it) }
+    /**
+     * Identifies the first small-icon row strictly below the big cards by selecting
+     * the topmost item in each visual column (invariant to per-item topMargin changes
+     * or RecyclerView ViewHolder rebinds during item click animations).
+     */
+    private fun findFirstSmallRowByColumn(
+        belowSmallItems: List<View>,
+        anchorBottom: Int,
+        stockRowGap: Int,
+        reservedSpace: Int
+    ): Set<View> {
+        if (belowSmallItems.isEmpty()) return emptySet()
+        val colTol = (belowSmallItems.minOf { it.width } / 2).coerceAtLeast(context.dp(12))
+        val columns = ArrayList<ArrayList<View>>()
+        for (item in belowSmallItems.sortedBy { it.left + it.width / 2 }) {
+            val cx = item.left + item.width / 2
+            val col = columns.firstOrNull { existing ->
+                val ex = existing[0].let { it.left + it.width / 2 }
+                abs(cx - ex) <= colTol
+            }
+            if (col != null) {
+                col.add(item)
+            } else {
+                columns.add(arrayListOf(item))
+            }
+        }
+
+        val firstRow = HashSet<View>(columns.size * 2)
+        val dupMaxTop = anchorBottom + stockRowGap + reservedSpace + context.dp(16)
+        for (col in columns) {
+            col.sortBy { it.top }
+            val topItem = col[0]
+            firstRow.add(topItem)
+            val topHasReserved = hasAppliedReservedMargin(topItem, reservedSpace)
+            for (idx in 1 until col.size) {
+                val candidate = col[idx]
+                val overlapsTop = candidate.top < topItem.bottom - context.dp(4)
+                val isFadingMarginedTwin = !topHasReserved &&
+                    hasAppliedReservedMargin(candidate, reservedSpace) &&
+                    candidate.top <= dupMaxTop
+                if (overlapsTop || isFadingMarginedTwin) {
+                    firstRow.add(candidate)
+                } else {
+                    break
+                }
+            }
+        }
+        return firstRow
+    }
+
+    private fun groupByTopRow(views: List<View>): List<List<View>> {
+        val sorted = views.sortedBy { it.top }
         val tolerance = context.dp(6)
         val rows = ArrayList<ArrayList<View>>()
         for (view in sorted) {
-            val baseTop = unmarginedTop(view)
             val last = rows.lastOrNull()
-            if (last == null || baseTop > unmarginedTop(last.first()) + tolerance) {
+            if (last == null || view.top > last.first().top + tolerance) {
                 rows.add(arrayListOf(view))
             } else {
                 last.add(view)
@@ -1062,10 +1128,20 @@ internal class PanelTheme(
             val gap = bigRows[1].minOf { it.top } - bigRows[0].maxOf { it.bottom }
             if (gap in 1..maxReasonableGap) return gap
         }
-        val smallRows = groupByBaseTopRow(belowSmallItems)
-        if (smallRows.size >= 2) {
-            val gap = smallRows[1].minOf { it.top } - smallRows[0].maxOf { it.bottom }
-            if (gap in 1..maxReasonableGap) return gap
+        if (belowSmallItems.size >= 2) {
+            val colTol = (belowSmallItems.minOf { it.width } / 2).coerceAtLeast(context.dp(12))
+            val cols = ArrayList<ArrayList<View>>()
+            for (item in belowSmallItems.sortedBy { it.left + it.width / 2 }) {
+                val cx = item.left + item.width / 2
+                val col = cols.firstOrNull { abs(cx - (it[0].left + it[0].width / 2)) <= colTol }
+                if (col != null) col.add(item) else cols.add(arrayListOf(item))
+            }
+            for (col in cols) {
+                if (col.size < 2) continue
+                col.sortBy { it.top }
+                val gap = col[1].top - col[0].bottom
+                if (gap in 1..maxReasonableGap) return gap
+            }
         }
         return context.dp(10)
     }

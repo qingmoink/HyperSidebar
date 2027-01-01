@@ -52,9 +52,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.qingmoink.hypersidebar.ui.AppController
+import com.qingmoink.hypersidebar.ui.AppDropdownPreference
 import com.qingmoink.hypersidebar.ui.BackgroundKind
 import com.qingmoink.hypersidebar.ui.BarBlurTarget
 import com.qingmoink.hypersidebar.ui.LocalBarBlurEnabled
+import com.qingmoink.hypersidebar.ui.LocalPopupBackdrop
 import com.qingmoink.hypersidebar.ui.barBackdropSource
 import com.qingmoink.hypersidebar.ui.barBlurModifier
 import com.qingmoink.hypersidebar.ui.rememberBarBackdrop
@@ -72,15 +74,6 @@ import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Back
-import top.yukonga.miuix.kmp.icon.extended.Delete
-import top.yukonga.miuix.kmp.icon.extended.Folder
-import top.yukonga.miuix.kmp.icon.extended.Mic
-import top.yukonga.miuix.kmp.icon.extended.Photos
-import top.yukonga.miuix.kmp.icon.extended.Refresh
-import top.yukonga.miuix.kmp.icon.extended.Reset
-import top.yukonga.miuix.kmp.icon.extended.ScreenCapture
-import top.yukonga.miuix.kmp.icon.extended.Settings
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SliderPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
@@ -279,20 +272,24 @@ internal fun SidebarStylePage(
                         insideMargin = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
                     )
                     Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
-                        WindowDropdownPreference(
-                            title = tr("文字与图标颜色", "Text & icon colors"),
-                            items = modeItems,
-                            selectedIndex = selectedModeIndex,
-                            onSelectedIndexChange = { idx ->
-                                val next = when (idx) {
-                                    1 -> SidebarStyleMode.DYNAMIC
-                                    2 -> SidebarStyleMode.CUSTOM
-                                    else -> SidebarStyleMode.DEFAULT
-                                }
-                                controller.updateSidebarStyleMode(next)
-                            },
-                            enabled = canEdit
-                        )
+                        androidx.compose.runtime.CompositionLocalProvider(
+                            LocalPopupBackdrop provides topBackdrop
+                        ) {
+                            AppDropdownPreference(
+                                title = tr("文字与图标颜色", "Text & icon colors"),
+                                items = modeItems,
+                                selectedIndex = selectedModeIndex,
+                                onSelectedIndexChange = { idx ->
+                                    val next = when (idx) {
+                                        1 -> SidebarStyleMode.DYNAMIC
+                                        2 -> SidebarStyleMode.CUSTOM
+                                        else -> SidebarStyleMode.DEFAULT
+                                    }
+                                    controller.updateSidebarStyleMode(next)
+                                },
+                                enabled = canEdit
+                            )
+                        }
                         if (controller.sidebarStyleMode == SidebarStyleMode.DYNAMIC) {
                             SwitchPreference(
                                 checked = controller.styleVideoRealtime,
@@ -619,18 +616,58 @@ private fun SidebarStyleLivePreviewCard(
     cardColors: CardColors,
     darkUi: Boolean
 ) {
-    // 0 = user's current background (if any), 1 = bright sample, 2 = dark sample
-    val userSlot = controller.slot(BackgroundKind.PORTRAIT)
-    val userBitmap: Bitmap? = if (controller.backgroundEnabled && !userSlot.useDefault) {
-        if (userSlot.videoEnabled && userSlot.hasVideo) userSlot.videoPoster else userSlot.preview
-    } else {
-        null
-    }
-    var previewBgMode by remember(userBitmap != null) {
-        mutableIntStateOf(if (userBitmap != null) 0 else 1)
+    // 0 = Game custom background, 3 = Video custom background, 1 = bright sample, 2 = dark sample
+    fun resolveTargetBg(target: SidebarTarget): Pair<Bitmap, Float>? {
+        if (!controller.backgroundEnabled) return null
+        val kinds = BackgroundKind.entries.filter { it.target == target }
+        for (kind in kinds) {
+            val slot = controller.slot(kind)
+            if (slot.useDefault) continue
+            val bmp: Bitmap? = if (slot.videoEnabled && slot.hasVideo) {
+                slot.videoPoster
+                    ?: slot.videoGallery.firstOrNull { it.id == slot.activeVideoId }?.poster
+                    ?: slot.videoGallery.firstOrNull { it.poster != null }?.poster
+            } else {
+                slot.preview
+                    ?: slot.gallery.firstOrNull { it.id == slot.activeImageId }?.preview
+                    ?: slot.gallery.firstOrNull { it.preview != null }?.preview
+            }
+            if (bmp != null) return bmp to slot.opacity
+        }
+        return null
     }
 
-    val previewOpacity = if (previewBgMode == 0 && userBitmap != null) userSlot.opacity else 1f
+    val rawGameBg = resolveTargetBg(SidebarTarget.GAME)
+    val rawVideoBg = resolveTargetBg(SidebarTarget.VIDEO)
+    val isSynced = controller.backgroundSyncMode != BackgroundSyncMode.NONE
+    val gameBg: Pair<Bitmap, Float>? = when (controller.backgroundSyncMode) {
+        BackgroundSyncMode.GAME_FOLLOWS_VIDEO -> rawVideoBg
+        else -> rawGameBg
+    }
+    val videoBg: Pair<Bitmap, Float>? = when (controller.backgroundSyncMode) {
+        BackgroundSyncMode.VIDEO_FOLLOWS_GAME,
+        BackgroundSyncMode.GAME_FOLLOWS_VIDEO -> null
+        BackgroundSyncMode.NONE -> rawVideoBg
+    }
+
+    val hasGameChip = gameBg != null
+    val hasVideoChip = videoBg != null
+    var previewBgMode by remember(hasGameChip, hasVideoChip) {
+        mutableIntStateOf(
+            when {
+                hasGameChip -> 0
+                hasVideoChip -> 3
+                else -> 1
+            }
+        )
+    }
+
+    val activeCustomBg: Pair<Bitmap, Float>? = when (previewBgMode) {
+        0 -> gameBg
+        3 -> videoBg
+        else -> null
+    }
+    val previewOpacity = activeCustomBg?.second ?: 1f
     val sampleLightBitmap = remember {
         Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888).apply {
             eraseColor(AndroidColor.rgb(240, 232, 236))
@@ -642,7 +679,8 @@ private fun SidebarStyleLivePreviewCard(
         }
     }
     val effectiveBitmap: Bitmap? = when (previewBgMode) {
-        0 -> userBitmap ?: sampleDarkBitmap
+        0 -> gameBg?.first ?: sampleDarkBitmap
+        3 -> videoBg?.first ?: sampleDarkBitmap
         1 -> sampleLightBitmap
         else -> sampleDarkBitmap
     }
@@ -730,9 +768,14 @@ private fun SidebarStyleLivePreviewCard(
                     fontWeight = FontWeight.SemiBold,
                     color = MiuixTheme.colorScheme.onSurface
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     val chipOptions = buildList {
-                        if (userBitmap != null) add(0 to tr("当前图", "Current"))
+                        if (hasGameChip) {
+                            add(0 to if (isSynced) tr("当前图", "Current") else tr("游戏", "Game"))
+                        }
+                        if (hasVideoChip) {
+                            add(3 to tr("视频", "Video"))
+                        }
                         add(1 to tr("亮底", "Light"))
                         add(2 to tr("暗底", "Dark"))
                     }
@@ -754,7 +797,7 @@ private fun SidebarStyleLivePreviewCard(
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(bg)
                                 .clickable { previewBgMode = modeId }
-                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
                 }
@@ -769,14 +812,17 @@ private fun SidebarStyleLivePreviewCard(
                     .background(Color(0xFF252525))
             ) {
                 when (previewBgMode) {
-                    0 -> if (userBitmap != null) {
-                        Image(
-                            bitmap = userBitmap.asImageBitmap(),
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            alpha = previewOpacity,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                    0, 3 -> {
+                        val bmp = activeCustomBg?.first
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                alpha = previewOpacity,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
                     1 -> Box(
                         modifier = Modifier

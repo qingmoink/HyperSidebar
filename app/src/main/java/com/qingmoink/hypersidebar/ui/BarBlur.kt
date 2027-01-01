@@ -1,213 +1,76 @@
 package com.qingmoink.hypersidebar.ui
 
-import android.graphics.RenderEffect as AndroidRenderEffect
-import android.graphics.RuntimeShader as AndroidRuntimeShader
-import android.graphics.Shader
 import android.os.Build
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import top.yukonga.miuix.kmp.basic.FloatingToolbarDefaults
 import top.yukonga.miuix.kmp.blur.BlendColorEntry
 import top.yukonga.miuix.kmp.blur.BlurBlendMode
 import top.yukonga.miuix.kmp.blur.BlurColors
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
-import top.yukonga.miuix.kmp.blur.drawBackdrop
-import top.yukonga.miuix.kmp.blur.isRuntimeShaderSupported
+import top.yukonga.miuix.kmp.blur.ProgressiveBlur
 import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.blur.progressiveTextureBlurBand
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.blur.textureBlur
+import top.yukonga.miuix.kmp.glass.GlassDropdownPreference
+import top.yukonga.miuix.kmp.glass.GlassPopupDefaults
+import top.yukonga.miuix.kmp.glass.GlassPopupVisuals
+import top.yukonga.miuix.kmp.glass.glass
+import top.yukonga.miuix.kmp.material.EdgeLightSource
+import top.yukonga.miuix.kmp.material.EdgeStroke
+import top.yukonga.miuix.kmp.material.GlassBackground
+import top.yukonga.miuix.kmp.material.GlassBlend
+import top.yukonga.miuix.kmp.material.GlassBlur
+import top.yukonga.miuix.kmp.material.GlassCapsule
+import top.yukonga.miuix.kmp.material.GlassColorBlendMode
+import top.yukonga.miuix.kmp.material.GlassColorLayer
+import top.yukonga.miuix.kmp.material.GlassEdge
+import top.yukonga.miuix.kmp.material.GlassEdgeStrokes
+import top.yukonga.miuix.kmp.material.GlassInner
+import top.yukonga.miuix.kmp.material.GlassLight
+import top.yukonga.miuix.kmp.material.GlassMaterial
+import top.yukonga.miuix.kmp.material.GlassReflect
+import top.yukonga.miuix.kmp.material.GlassRefract
+import top.yukonga.miuix.kmp.material.GlassShape
+import top.yukonga.miuix.kmp.material.GlassStyle
+import top.yukonga.miuix.kmp.material.internal.InternalGraphicsResourceApi
+import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
+import top.yukonga.miuix.kmp.preference.WindowDropdownPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 internal val LocalBarBlurEnabled = staticCompositionLocalOf { false }
 internal val LocalBarMaterialStyle = staticCompositionLocalOf { BarMaterialStyle.LightFrosted }
+internal val LocalPopupBackdrop = staticCompositionLocalOf<LayerBackdrop?> { null }
 
 internal enum class BarBlurTarget {
     FloatingBar,
     TopBar,
     BottomBar
 }
-
-private const val LIQUID_GLASS_PILL_AGSL = """
-uniform shader content;
-uniform float2 size;
-uniform float cornerRadius;
-uniform float refractStrength;
-uniform float rimWidth;
-uniform float rimStroke;
-uniform float dispersion;
-uniform float4 tintColor;
-uniform float saturation;
-uniform float isDark;
-
-float sdRoundedBox(float2 p, float2 b, float r) {
-    float2 q = abs(p) - b + float2(r);
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
-}
-
-float2 gradRoundedBox(float2 p, float2 b, float r) {
-    float eps = 1.0;
-    float dx = sdRoundedBox(p + float2(eps, 0.0), b, r) - sdRoundedBox(p - float2(eps, 0.0), b, r);
-    float dy = sdRoundedBox(p + float2(0.0, eps), b, r) - sdRoundedBox(p - float2(0.0, eps), b, r);
-    float2 g = float2(dx, dy);
-    return g / (length(g) + 0.0001);
-}
-
-half4 main(float2 fragCoord) {
-    float2 minP = float2(1.0, 1.0);
-    float2 maxP = max(size - float2(1.0, 1.0), minP);
-
-    float2 halfSize = size * 0.5;
-    float r = min(cornerRadius, min(halfSize.x, halfSize.y));
-    float2 p = fragCoord - halfSize;
-    float sd = sdRoundedBox(p, halfSize, r);
-    float distFromEdge = max(-sd, 0.0);
-    float2 n = gradRoundedBox(p, halfSize, r);
-
-    float edgeT = clamp(1.0 - distFromEdge / max(rimWidth, 1.0), 0.0, 1.0);
-    float curve = edgeT * edgeT * (3.0 - 2.0 * edgeT) * edgeT;
-    float disp = refractStrength * curve;
-
-    float2 posR = clamp(fragCoord - n * (disp * (1.0 + dispersion)), minP, maxP);
-    float2 posG = clamp(fragCoord - n * disp, minP, maxP);
-    float2 posB = clamp(fragCoord - n * (disp * (1.0 - dispersion)), minP, maxP);
-
-    half rCh = content.eval(posR).r;
-    half gCh = content.eval(posG).g;
-    half bCh = content.eval(posB).b;
-    half3 rgb = half3(rCh, gCh, bCh);
-
-    half luma = dot(rgb, half3(0.2126, 0.7152, 0.0722));
-    rgb = mix(half3(luma), rgb, half(saturation));
-    rgb = mix(rgb, half3(tintColor.rgb), half(tintColor.a));
-
-    float rimLine = smoothstep(rimStroke, 0.0, distFromEdge);
-    float innerGlow = smoothstep(rimWidth * 0.65, 0.0, distFromEdge);
-    float2 lightDir = normalize(float2(-0.62, -0.78));
-    float spec1 = pow(max(dot(n, lightDir), 0.0), 1.8);
-    float spec2 = pow(max(dot(n, -lightDir), 0.0), 2.4) * 0.65;
-    float rimIntensity = rimLine * (0.34 + spec1 * 0.90 + spec2);
-    float topSheen = smoothstep(size.y * 0.50, 0.0, fragCoord.y) * (isDark > 0.5 ? 0.04 : 0.14);
-
-    half gloss = half(topSheen + innerGlow * (isDark > 0.5 ? 0.03 : 0.08) + rimIntensity * (isDark > 0.5 ? 0.48 : 0.80));
-    rgb += half3(1.0) * gloss;
-
-    return half4(clamp(rgb, half3(0.0), half3(1.0)), 1.0);
-}
-"""
-
-private const val LIQUID_GLASS_BOTTOM_BAR_AGSL = """
-uniform shader content;
-uniform float2 size;
-uniform float refractStrength;
-uniform float rimWidth;
-uniform float rimStroke;
-uniform float dispersion;
-uniform float4 tintColor;
-uniform float saturation;
-uniform float isDark;
-
-half4 main(float2 fragCoord) {
-    float2 minP = float2(1.0, 1.0);
-    float2 maxP = max(size - float2(1.0, 1.0), minP);
-
-    float distFromTop = max(fragCoord.y, 0.0);
-    float edgeT = clamp(1.0 - distFromTop / max(rimWidth, 1.0), 0.0, 1.0);
-    float curve = edgeT * edgeT * (3.0 - 2.0 * edgeT) * edgeT;
-    float disp = refractStrength * curve;
-
-    float2 n = float2(0.0, -1.0);
-    float2 posR = clamp(fragCoord - n * (disp * (1.0 + dispersion)), minP, maxP);
-    float2 posG = clamp(fragCoord - n * disp, minP, maxP);
-    float2 posB = clamp(fragCoord - n * (disp * (1.0 - dispersion)), minP, maxP);
-
-    half rCh = content.eval(posR).r;
-    half gCh = content.eval(posG).g;
-    half bCh = content.eval(posB).b;
-    half3 rgb = half3(rCh, gCh, bCh);
-
-    half luma = dot(rgb, half3(0.2126, 0.7152, 0.0722));
-    rgb = mix(half3(luma), rgb, half(saturation));
-    rgb = mix(rgb, half3(tintColor.rgb), half(tintColor.a));
-
-    float nx = (fragCoord.x / max(size.x, 1.0)) * 2.0 - 1.0;
-    float horizontalLight = 0.62 + 0.38 * (1.0 - nx * nx);
-    float rimLine = smoothstep(rimStroke, 0.0, distFromTop) * horizontalLight;
-    float innerSheen = smoothstep(rimWidth * 0.85, 0.0, distFromTop);
-
-    half gloss = half(
-        innerSheen * (isDark > 0.5 ? 0.05 : 0.14) +
-        rimLine * (isDark > 0.5 ? 0.30 : 0.65)
-    );
-    rgb += half3(1.0) * gloss;
-
-    return half4(clamp(rgb, half3(0.0), half3(1.0)), 1.0);
-}
-"""
-
-private const val PROGRESSIVE_GLASS_TOP_BAR_AGSL = """
-uniform shader content;
-uniform float2 size;
-uniform float maxBlur;
-uniform float4 tintColor;
-uniform float saturation;
-
-half4 main(float2 fragCoord) {
-    float2 minP = float2(1.0, 1.0);
-    float2 maxP = max(size - float2(1.0, 1.0), minP);
-
-    float rawT = clamp((size.y - fragCoord.y) / max(size.y, 1.0), 0.0, 1.0);
-    float blurMask = smoothstep(0.0, 0.92, rawT);
-    float radius = maxBlur * blurMask * blurMask;
-
-    half3 rgb;
-    if (radius < 0.35) {
-        rgb = content.eval(clamp(fragCoord, minP, maxP)).rgb;
-    } else {
-        float angleOffset = fract(52.9829189 * fract(dot(fragCoord, float2(0.06711056, 0.00583715)))) * 6.2831853;
-
-        half3 acc = content.eval(clamp(fragCoord, minP, maxP)).rgb * 1.4;
-        float totalW = 1.4;
-
-        float r1 = radius * 0.35;
-        for (int i = 0; i < 6; i++) {
-            float a = angleOffset + float(i) * 1.04719755;
-            float2 o = float2(cos(a), sin(a)) * r1;
-            acc += content.eval(clamp(fragCoord + o, minP, maxP)).rgb * 1.15;
-            totalW += 1.15;
-        }
-        float r2 = radius * 0.68;
-        for (int i = 0; i < 10; i++) {
-            float a = angleOffset + 0.31415926 + float(i) * 0.62831853;
-            float2 o = float2(cos(a), sin(a)) * r2;
-            acc += content.eval(clamp(fragCoord + o, minP, maxP)).rgb * 0.85;
-            totalW += 0.85;
-        }
-        float r3 = radius;
-        for (int i = 0; i < 14; i++) {
-            float a = angleOffset + 0.22439947 + float(i) * 0.44879895;
-            float2 o = float2(cos(a), sin(a)) * r3;
-            acc += content.eval(clamp(fragCoord + o, minP, maxP)).rgb * 0.50;
-            totalW += 0.50;
-        }
-        rgb = acc / half(totalW);
-    }
-
-    float tintMask = smoothstep(0.0, 1.0, rawT);
-    half luma = dot(rgb, half3(0.2126, 0.7152, 0.0722));
-    rgb = mix(half3(luma), rgb, half(mix(1.0, saturation, tintMask)));
-    rgb = mix(rgb, half3(tintColor.rgb), half(tintColor.a * tintMask * tintMask));
-
-    return half4(clamp(rgb, half3(0.0), half3(1.0)), 1.0);
-}
-"""
 
 internal fun isBarBlurSupported(): Boolean {
     return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -218,16 +81,143 @@ internal fun isBarBlurSupported(): Boolean {
 internal fun rememberBarBackdrop(enabled: Boolean): LayerBackdrop? {
     if (!enabled || !isBarBlurSupported()) return null
     val surfaceColor = MiuixTheme.colorScheme.surface
-    return rememberLayerBackdrop {
-        drawRect(surfaceColor)
-        drawContent()
-    }
+    return rememberLayerBackdrop(
+        onDrawUnderlay = {
+            drawRect(surfaceColor)
+        }
+    )
 }
 
 internal fun Modifier.barBackdropSource(backdrop: LayerBackdrop?): Modifier {
     return if (backdrop != null) this.layerBackdrop(backdrop) else this
 }
 
+/**
+ * Identity / passthrough [GlassStyle] with `unShade = 1f` and zero darkening/burn.
+ * Components like `GlassNavigationBar` and `GlassPopupBackground` enable `shading = true`
+ * by default using `GlassDefaults.style` (which crushes dark UI to pure black via
+ * negative brightness + burn = 1.0). Passing this style lets [softGlassMaterial] and
+ * frosted materials render with their true neutral Xiaomi Control Center luminance.
+ */
+internal val neutralPassthroughGlassStyle: GlassStyle = GlassStyle(
+    blend = GlassBlend(
+        curveA = 0.0f,
+        curveB = 0.0f,
+        curveC = 0.0f,
+        curveD = 1.0f,
+        amount = 0.0f,
+        saturation = 1.0f,
+        brightness = 0.0f,
+        darker = 0.0f,
+        darkerStart = 1.0f,
+        darkerEnd = 1.0f,
+    ),
+    inner = GlassInner(
+        bottom = 0.0f,
+        tint = Color.Transparent,
+        tintStrength = 0.0f,
+        colorWhite = 0.0f,
+        colorMix = 0.0f,
+        colorPow = 1.0f,
+        alpha = 1.0f,
+    ),
+    edge = GlassEdge(
+        width = 0.0f,
+        pow = 1.0f,
+        thickness = 0.0f,
+        reflectOffset = 0.0f,
+    ),
+    reflect = GlassReflect(
+        lighten = 0.0f,
+        strength = 0.0f,
+    ),
+    light = GlassLight(
+        directionX = 0.0f,
+        directionY = 0.0f,
+        directionZ = -1.0f,
+        intensity = 0.0f,
+        oppositeIntensity = 0.0f,
+        angleRange = 1.0f,
+    ),
+    refract = GlassRefract(ior = 1.0f),
+    background = GlassBackground(
+        saturation = 1.0f,
+        brightness = 0.0f,
+        burn = 0.0f,
+        unShade = 1.0f,
+    ),
+    blur = GlassBlur(small = 0.0f, big = 0.0f),
+)
+
+/**
+ * Xiaomi HyperOS Control Center "Soft Glass" (柔光玻璃) material recipe:
+ * - Dark mode: deep creamy Gaussian diffusion (26dp) + pure neutral satin graphite mist
+ *   (#242424 over pure black, #343434 over dark cards, zero blue cast, comfortable on OLED).
+ * - Light mode: airy cool-pearl translucent satin glass (14dp blur + subtle cool-silver tint)
+ *   so it reads clearly as luminous frosted glass rather than flat milky-white Light Frosted.
+ */
+@Composable
+internal fun softGlassMaterial(dark: Boolean): GlassMaterial = remember(dark) {
+    if (dark) {
+        GlassMaterial(
+            blurRadius = 26.dp,
+            first = GlassColorLayer(
+                color = Color(0x6E2A2A2A),
+                mode = GlassColorBlendMode.SrcOver
+            ),
+            second = GlassColorLayer(
+                color = Color(0x12FFFFFF),
+                mode = GlassColorBlendMode.PlusLighter
+            )
+        )
+    } else {
+        GlassMaterial(
+            blurRadius = 14.dp,
+            first = GlassColorLayer(
+                color = Color(0x3CDDE3EE),
+                mode = GlassColorBlendMode.SrcOver
+            ),
+            second = GlassColorLayer(
+                color = Color(0x42FFFFFF),
+                mode = GlassColorBlendMode.SoftLight
+            )
+        )
+    }
+}
+
+/**
+ * Rim stroke for Soft Glass: in dark mode uses Miuix's crisp silver-white edge stroke;
+ * in light mode uses a delicate cool-silver bevel edge so the glass contour stays
+ * clearly visible against pure white cards (white-on-white strokes vanish).
+ */
+@Composable
+internal fun softGlassStroke(dark: Boolean): EdgeStroke = remember(dark) {
+    if (dark) {
+        GlassEdgeStrokes.forTheme(isDark = true)
+    } else {
+        EdgeStroke(
+            width = 1.0.dp,
+            bevel = 1.4.dp,
+            color = Color(0x2E647084),
+            primary = EdgeLightSource(
+                x = 0.12f,
+                y = 0.10f,
+                z = 0.25f,
+                color = Color.White.copy(alpha = 0.95f),
+                intensity = 1.45f
+            ),
+            secondary = EdgeLightSource(
+                x = 0.88f,
+                y = 0.90f,
+                z = 0.25f,
+                color = Color(0x526E7B90),
+                intensity = 1.25f
+            )
+        )
+    }
+}
+
+@OptIn(InternalGraphicsResourceApi::class)
 @Composable
 internal fun barBlurModifier(
     backdrop: LayerBackdrop?,
@@ -271,144 +261,433 @@ internal fun barBlurModifier(
                 shape = shape,
                 blurRadius = 22f,
                 noiseCoefficient = 0.008f,
-                colors = colors,
-                highlight = null
+                colors = colors
             )
         }
         BarMaterialStyle.SoftGlass -> {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return Modifier
+            val airyGlassMaterial = softGlassMaterial(dark)
             when (target) {
                 BarBlurTarget.FloatingBar -> {
-                    val pillShader = remember { AndroidRuntimeShader(LIQUID_GLASS_PILL_AGSL) }
-                    val tint = if (dark) {
-                        Color(0xFF141418).copy(alpha = 0.34f)
-                    } else {
-                        Color.White.copy(alpha = 0.24f)
-                    }
-                    Modifier.drawBackdrop(
+                    val stroke = softGlassStroke(dark)
+                    Modifier.glass(
                         backdrop = backdrop,
-                        shape = { shape },
-                        effects = {
-                            val w = size.width
-                            val h = size.height
-                            if (w > 1f && h > 1f) {
-                                val blurPx = 3.5.dp.toPx()
-                                val cornerPx = FloatingToolbarDefaults.CornerRadius.toPx()
-                                val rimPx = (h * 0.44f).coerceAtMost(24.dp.toPx())
-                                val refractPx = 14.dp.toPx()
-                                val strokePx = 1.15.dp.toPx()
-
-                                pillShader.setFloatUniform("size", w, h)
-                                pillShader.setFloatUniform("cornerRadius", cornerPx)
-                                pillShader.setFloatUniform("refractStrength", refractPx)
-                                pillShader.setFloatUniform("rimWidth", rimPx)
-                                pillShader.setFloatUniform("rimStroke", strokePx)
-                                pillShader.setFloatUniform("dispersion", 0.16f)
-                                pillShader.setFloatUniform(
-                                    "tintColor",
-                                    tint.red,
-                                    tint.green,
-                                    tint.blue,
-                                    tint.alpha
-                                )
-                                pillShader.setFloatUniform("saturation", if (dark) 1.32f else 1.40f)
-                                pillShader.setFloatUniform("isDark", if (dark) 1f else 0f)
-
-                                val blurFx = AndroidRenderEffect.createBlurEffect(
-                                    blurPx,
-                                    blurPx,
-                                    Shader.TileMode.CLAMP
-                                )
-                                val glassFx = AndroidRenderEffect.createRuntimeShaderEffect(
-                                    pillShader,
-                                    "content"
-                                )
-                                renderEffect = AndroidRenderEffect.createChainEffect(glassFx, blurFx)
-                                    .asComposeRenderEffect()
-                            }
-                        }
+                        shape = GlassCapsule,
+                        material = airyGlassMaterial,
+                        stroke = stroke,
+                        shading = false
                     )
                 }
                 BarBlurTarget.BottomBar -> {
-                    val bottomShader = remember { AndroidRuntimeShader(LIQUID_GLASS_BOTTOM_BAR_AGSL) }
-                    val tint = if (dark) {
-                        Color(0xFF141418).copy(alpha = 0.34f)
-                    } else {
-                        Color.White.copy(alpha = 0.26f)
+                    val flatShape = remember { GlassShape(0.dp) }
+                    val topRimBrush = remember(dark) {
+                        val centerAlpha = if (dark) 0.34f else 0.78f
+                        val sideAlpha = if (dark) 0.14f else 0.40f
+                        Brush.horizontalGradient(
+                            0f to Color.White.copy(alpha = sideAlpha),
+                            0.5f to Color.White.copy(alpha = centerAlpha),
+                            1f to Color.White.copy(alpha = sideAlpha)
+                        )
                     }
-                    Modifier.drawBackdrop(
-                        backdrop = backdrop,
-                        shape = { RectangleShape },
-                        effects = {
-                            val w = size.width
-                            val h = size.height
-                            if (w > 1f && h > 1f) {
-                                val blurPx = 4.0.dp.toPx()
-                                val rimPx = 18.dp.toPx()
-                                val refractPx = 13.dp.toPx()
-                                val strokePx = 1.0.dp.toPx()
-
-                                bottomShader.setFloatUniform("size", w, h)
-                                bottomShader.setFloatUniform("refractStrength", refractPx)
-                                bottomShader.setFloatUniform("rimWidth", rimPx)
-                                bottomShader.setFloatUniform("rimStroke", strokePx)
-                                bottomShader.setFloatUniform("dispersion", 0.14f)
-                                bottomShader.setFloatUniform(
-                                    "tintColor",
-                                    tint.red,
-                                    tint.green,
-                                    tint.blue,
-                                    tint.alpha
-                                )
-                                bottomShader.setFloatUniform("saturation", if (dark) 1.32f else 1.40f)
-                                bottomShader.setFloatUniform("isDark", if (dark) 1f else 0f)
-
-                                val blurFx = AndroidRenderEffect.createBlurEffect(
-                                    blurPx,
-                                    blurPx,
-                                    Shader.TileMode.CLAMP
-                                )
-                                val glassFx = AndroidRenderEffect.createRuntimeShaderEffect(
-                                    bottomShader,
-                                    "content"
-                                )
-                                renderEffect = AndroidRenderEffect.createChainEffect(glassFx, blurFx)
-                                    .asComposeRenderEffect()
-                            }
+                    Modifier
+                        .glass(
+                            backdrop = backdrop,
+                            shape = flatShape,
+                            material = airyGlassMaterial,
+                            stroke = null,
+                            shading = false
+                        )
+                        .drawBehind {
+                            val strokePx = 0.75.dp.toPx()
+                            drawLine(
+                                brush = topRimBrush,
+                                start = Offset(0f, strokePx * 0.5f),
+                                end = Offset(size.width, strokePx * 0.5f),
+                                strokeWidth = strokePx
+                            )
                         }
-                    )
                 }
                 BarBlurTarget.TopBar -> {
-                    val topShader = remember { AndroidRuntimeShader(PROGRESSIVE_GLASS_TOP_BAR_AGSL) }
+                    // Airy progressive blur band + lighter seamless top scrim (no hard bottom edge)
                     val surfaceColor = MiuixTheme.colorScheme.surface
-                    val edgeTint = surfaceColor.copy(alpha = if (dark) 0.62f else 0.72f)
-                    Modifier.drawBackdrop(
-                        backdrop = backdrop,
-                        shape = { RectangleShape },
-                        effects = {
-                            val w = size.width
-                            val h = size.height
-                            if (w > 1f && h > 1f) {
-                                topShader.setFloatUniform("size", w, h)
-                                topShader.setFloatUniform("maxBlur", 16.dp.toPx())
-                                topShader.setFloatUniform(
-                                    "tintColor",
-                                    edgeTint.red,
-                                    edgeTint.green,
-                                    edgeTint.blue,
-                                    edgeTint.alpha
-                                )
-                                topShader.setFloatUniform("saturation", if (dark) 1.18f else 1.20f)
-
-                                renderEffect = AndroidRenderEffect.createRuntimeShaderEffect(
-                                    topShader,
-                                    "content"
-                                ).asComposeRenderEffect()
-                            }
+                    val scrimBrush = remember(surfaceColor, dark) {
+                        val topAlpha = if (dark) 0.42f else 0.48f
+                        Brush.verticalGradient(
+                            0f to surfaceColor.copy(alpha = topAlpha),
+                            0.25f to surfaceColor.copy(alpha = topAlpha * 0.82f),
+                            0.55f to surfaceColor.copy(alpha = topAlpha * 0.48f),
+                            0.82f to surfaceColor.copy(alpha = topAlpha * 0.15f),
+                            1f to Color.Transparent
+                        )
+                    }
+                    Modifier
+                        .progressiveTextureBlurBand(
+                            backdrop = backdrop,
+                            shape = RectangleShape,
+                            gradient = ProgressiveBlur.Top,
+                            blurRadius = 14f
+                        )
+                        .drawBehind {
+                            drawRect(brush = scrimBrush)
                         }
-                    )
                 }
             }
         }
+        BarMaterialStyle.LiquidGlass -> {
+            when (target) {
+                BarBlurTarget.FloatingBar -> {
+                    val liquidStyle = remember(dark) { liquidGlassNavStyle(dark) }
+                    val stroke = remember(dark) { GlassEdgeStrokes.forTheme(isDark = dark) }
+                    Modifier.glass(
+                        backdrop = backdrop,
+                        shape = GlassCapsule,
+                        style = liquidStyle,
+                        material = null,
+                        stroke = stroke,
+                        shading = true
+                    )
+                }
+                BarBlurTarget.BottomBar -> {
+                    val liquidFlatMaterial = remember(dark) {
+                        GlassMaterial(
+                            blurRadius = 5.dp,
+                            first = GlassColorLayer(
+                                color = if (dark) Color(0x10000000) else Color(0x04000000),
+                                mode = GlassColorBlendMode.PlusDarker
+                            ),
+                            second = GlassColorLayer(
+                                color = if (dark) Color(0x28565656) else Color(0x38FFFFFF),
+                                mode = GlassColorBlendMode.SoftLight
+                            )
+                        )
+                    }
+                    val flatShape = remember { GlassShape(0.dp) }
+                    val topRimBrush = remember(dark) {
+                        val centerAlpha = if (dark) 0.50f else 0.88f
+                        val sideAlpha = if (dark) 0.20f else 0.48f
+                        Brush.horizontalGradient(
+                            0f to Color.White.copy(alpha = sideAlpha),
+                            0.5f to Color.White.copy(alpha = centerAlpha),
+                            1f to Color.White.copy(alpha = sideAlpha)
+                        )
+                    }
+                    val topSheenBrush = remember(dark) {
+                        Brush.verticalGradient(
+                            0f to Color.White.copy(alpha = if (dark) 0.11f else 0.24f),
+                            1f to Color.Transparent
+                        )
+                    }
+                    Modifier
+                        .glass(
+                            backdrop = backdrop,
+                            shape = flatShape,
+                            material = liquidFlatMaterial,
+                            stroke = null,
+                            shading = false
+                        )
+                        .drawBehind {
+                            val strokePx = 0.9.dp.toPx()
+                            val sheenH = 10.dp.toPx().coerceAtMost(size.height)
+                            drawRect(
+                                brush = topSheenBrush,
+                                size = size.copy(height = sheenH)
+                            )
+                            drawLine(
+                                brush = topRimBrush,
+                                start = Offset(0f, strokePx * 0.5f),
+                                end = Offset(size.width, strokePx * 0.5f),
+                                strokeWidth = strokePx
+                            )
+                        }
+                }
+                BarBlurTarget.TopBar -> {
+                    val surfaceColor = MiuixTheme.colorScheme.surface
+                    val scrimBrush = remember(surfaceColor, dark) {
+                        val topAlpha = if (dark) 0.30f else 0.36f
+                        Brush.verticalGradient(
+                            0f to surfaceColor.copy(alpha = topAlpha),
+                            0.28f to surfaceColor.copy(alpha = topAlpha * 0.78f),
+                            0.60f to surfaceColor.copy(alpha = topAlpha * 0.38f),
+                            0.85f to surfaceColor.copy(alpha = topAlpha * 0.10f),
+                            1f to Color.Transparent
+                        )
+                    }
+                    Modifier
+                        .progressiveTextureBlurBand(
+                            backdrop = backdrop,
+                            shape = RectangleShape,
+                            gradient = ProgressiveBlur.Top,
+                            blurRadius = 10f
+                        )
+                        .drawBehind {
+                            drawRect(brush = scrimBrush)
+                        }
+                }
+            }
+        }
+    }
+}
+
+internal fun Modifier.glassTouchGlow(
+    enabled: Boolean,
+    isLiquid: Boolean,
+    dark: Boolean
+): Modifier {
+    if (!enabled) return this
+    return composed {
+        var touchPos by remember { mutableStateOf(Offset.Unspecified) }
+        var isTouching by remember { mutableStateOf(false) }
+        val glowAlpha = remember { Animatable(0f) }
+
+        LaunchedEffect(isTouching) {
+            glowAlpha.animateTo(
+                targetValue = if (isTouching) 1f else 0f,
+                animationSpec = tween(durationMillis = if (isTouching) 110 else 260)
+            )
+        }
+
+        this
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val active = event.changes.firstOrNull { it.pressed }
+                        if (active != null) {
+                            touchPos = active.position
+                            isTouching = true
+                        } else if (isTouching) {
+                            isTouching = false
+                        }
+                    }
+                }
+            }
+            .drawWithContent {
+                drawContent()
+                val alpha = glowAlpha.value
+                val center = touchPos
+                if (alpha <= 0.004f || center == Offset.Unspecified || size.width <= 1f || size.height <= 1f) {
+                    return@drawWithContent
+                }
+                val radius = (if (isLiquid) 84.dp else 72.dp).toPx()
+                val corner = CornerRadius(size.height * 0.5f, size.height * 0.5f)
+                val coreAlpha = (if (dark) (if (isLiquid) 0.34f else 0.24f) else (if (isLiquid) 0.44f else 0.32f)) * alpha
+                val midAlpha = coreAlpha * 0.42f
+                val glowColor = if (dark) Color.White else Color(0xFFFFFFFF)
+
+                drawRoundRect(
+                    brush = Brush.radialGradient(
+                        0f to glowColor.copy(alpha = coreAlpha),
+                        0.45f to glowColor.copy(alpha = midAlpha),
+                        1f to Color.Transparent,
+                        center = center,
+                        radius = radius
+                    ),
+                    cornerRadius = corner
+                )
+
+                val strokePx = (if (isLiquid) 1.4.dp else 1.1.dp).toPx()
+                val rimAlpha = (if (dark) (if (isLiquid) 0.72f else 0.50f) else (if (isLiquid) 0.85f else 0.60f)) * alpha
+                drawRoundRect(
+                    brush = Brush.radialGradient(
+                        0f to glowColor.copy(alpha = rimAlpha),
+                        0.72f to glowColor.copy(alpha = rimAlpha * 0.28f),
+                        1f to Color.Transparent,
+                        center = center,
+                        radius = radius * 1.25f
+                    ),
+                    cornerRadius = corner,
+                    style = Stroke(width = strokePx)
+                )
+            }
+    }
+}
+
+/**
+ * Crisp dual-corner specular glass rim stroke for Liquid Glass popups:
+ * continuous silver-white perimeter with bright top-left and bottom-right
+ * specular catchlights so the glass edge stays unmistakably sharp over dark UI.
+ */
+@Composable
+internal fun liquidGlassPopupStroke(dark: Boolean): EdgeStroke = remember(dark) {
+    if (dark) {
+        EdgeStroke(
+            width = 1.0.dp,
+            bevel = 1.4.dp,
+            color = Color.White.copy(alpha = 0.22f),
+            primary = EdgeLightSource(
+                x = 0.10f,
+                y = 0.08f,
+                z = 0.25f,
+                color = Color.White.copy(alpha = 0.88f),
+                intensity = 1.55f
+            ),
+            secondary = EdgeLightSource(
+                x = 0.90f,
+                y = 0.92f,
+                z = 0.25f,
+                color = Color.White.copy(alpha = 0.70f),
+                intensity = 1.35f
+            )
+        )
+    } else {
+        EdgeStroke(
+            width = 1.0.dp,
+            bevel = 1.4.dp,
+            color = Color.White.copy(alpha = 0.42f),
+            primary = EdgeLightSource(
+                x = 0.10f,
+                y = 0.08f,
+                z = 0.25f,
+                color = Color.White.copy(alpha = 0.95f),
+                intensity = 1.50f
+            ),
+            secondary = EdgeLightSource(
+                x = 0.90f,
+                y = 0.92f,
+                z = 0.25f,
+                color = Color.White.copy(alpha = 0.78f),
+                intensity = 1.25f
+            )
+        )
+    }
+}
+
+@OptIn(InternalGraphicsResourceApi::class)
+@Composable
+internal fun appGlassPopupVisuals(dark: Boolean): GlassPopupVisuals {
+    val material = LocalBarMaterialStyle.current
+    val baseColor = MiuixTheme.colorScheme.surfaceContainer
+    return when (material) {
+        BarMaterialStyle.LightFrosted -> {
+            val frostedMat = remember(baseColor, dark) {
+                GlassMaterial(
+                    blurRadius = 28.dp,
+                    first = GlassColorLayer(
+                        color = baseColor.copy(alpha = if (dark) 0.76f else 0.86f),
+                        mode = GlassColorBlendMode.SrcOver
+                    )
+                )
+            }
+            GlassPopupDefaults.visuals(
+                style = neutralPassthroughGlassStyle,
+                material = frostedMat,
+                stroke = null,
+                containerColor = baseColor
+            )
+        }
+        BarMaterialStyle.SoftGlass -> {
+            GlassPopupDefaults.visuals(
+                style = neutralPassthroughGlassStyle,
+                material = softGlassMaterial(dark),
+                stroke = softGlassStroke(dark),
+                containerColor = baseColor
+            )
+        }
+        BarMaterialStyle.LiquidGlass -> {
+            val liquidStyle = remember(dark) { liquidGlassPopupStyle(dark) }
+            GlassPopupDefaults.visuals(
+                style = liquidStyle,
+                material = null,
+                stroke = liquidGlassPopupStroke(dark),
+                containerColor = baseColor
+            )
+        }
+    }
+}
+
+@OptIn(InternalGraphicsResourceApi::class)
+@Composable
+internal fun popupSurfaceModifier(
+    backdrop: LayerBackdrop?,
+    dark: Boolean,
+    shape: Shape
+): Modifier {
+    if (backdrop == null) return Modifier
+    val material = LocalBarMaterialStyle.current
+    val baseColor = MiuixTheme.colorScheme.surfaceContainer
+    return when (material) {
+        BarMaterialStyle.LightFrosted -> {
+            val colors = remember(baseColor, dark) {
+                BlurColors(
+                    blendColors = listOf(
+                        BlendColorEntry(
+                            baseColor.copy(alpha = if (dark) 0.72f else 0.78f),
+                            BlurBlendMode.SrcOver
+                        )
+                    ),
+                    brightness = 0f,
+                    contrast = 1.02f,
+                    saturation = 1.12f
+                )
+            }
+            Modifier.textureBlur(
+                backdrop = backdrop,
+                shape = shape,
+                blurRadius = 22f,
+                noiseCoefficient = 0.008f,
+                colors = colors
+            )
+        }
+        BarMaterialStyle.SoftGlass -> {
+            val softMat = softGlassMaterial(dark)
+            val glassShape = remember { GlassShape(16.dp) }
+            val stroke = softGlassStroke(dark)
+            Modifier.glass(
+                backdrop = backdrop,
+                shape = glassShape,
+                material = softMat,
+                stroke = stroke,
+                shading = false
+            )
+        }
+        BarMaterialStyle.LiquidGlass -> {
+            val liquidStyle = remember(dark) { liquidGlassPopupStyle(dark) }
+            val glassShape = remember { GlassShape(16.dp) }
+            val stroke = liquidGlassPopupStroke(dark)
+            Modifier.glass(
+                backdrop = backdrop,
+                shape = glassShape,
+                style = liquidStyle,
+                material = null,
+                stroke = stroke,
+                shading = true
+            )
+        }
+    }
+}
+
+@Composable
+internal fun AppDropdownPreference(
+    title: String,
+    items: List<String>,
+    selectedIndex: Int,
+    onSelectedIndexChange: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    summary: String? = null,
+    enabled: Boolean = true
+) {
+    val backdrop = LocalPopupBackdrop.current
+    val dark = MiuixTheme.colorScheme.background.luminance() < 0.5f
+    if (backdrop != null) {
+        GlassDropdownPreference(
+            onSelectedIndexChange = onSelectedIndexChange,
+            items = items,
+            selectedIndex = selectedIndex,
+            title = title,
+            backdrop = backdrop,
+            modifier = modifier,
+            enabled = enabled,
+            summary = summary,
+            visuals = appGlassPopupVisuals(dark)
+        )
+    } else {
+        WindowDropdownPreference(
+            title = title,
+            summary = summary,
+            items = items,
+            selectedIndex = selectedIndex,
+            onSelectedIndexChange = onSelectedIndexChange,
+            modifier = modifier,
+            enabled = enabled
+        )
     }
 }

@@ -81,7 +81,8 @@ internal object SidebarAppearance {
         val shadowDy: Float,
         val shadowColor: Int,
         val isSecondaryByDefault: Boolean,
-        val isAccentByDefault: Boolean
+        var appliedColors: ColorStateList? = null,
+        var hostStaticAccent: Boolean = false
     )
 
     private data class OrigImageStyle(
@@ -547,7 +548,6 @@ internal object SidebarAppearance {
             val sp = tv.textSize / tv.resources.displayMetrics.scaledDensity
             val alpha = Color.alpha(curColor)
             val isSec = alpha < 210 || sp <= 11.2f
-            val isAcc = isChromaticAccentColor(curColor)
             OrigTextStyle(
                 colors = tv.textColors,
                 currentColor = curColor,
@@ -556,8 +556,7 @@ internal object SidebarAppearance {
                 shadowDx = tv.shadowDx,
                 shadowDy = tv.shadowDy,
                 shadowColor = tv.shadowColor,
-                isSecondaryByDefault = isSec,
-                isAccentByDefault = isAcc
+                isSecondaryByDefault = isSec
             )
         }
 
@@ -570,19 +569,40 @@ internal object SidebarAppearance {
 
         if (palette == null) return
 
-        // Keep white text intact on solid-filled mode toggle pills (e.g. red 狂暴模式 button).
+        // Keep stock colors intact on mode toggle buttons (均衡模式 / 狂暴模式 / 性能模式)
+        // and any solid-filled checked RadioButton pills.
         if (isSolidPillText(tv)) {
-            tv.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+            if (orig.appliedColors != null) {
+                orig.appliedColors = null
+                orig.hostStaticAccent = false
+                if (orig.colors != null) tv.setTextColor(orig.colors)
+                else tv.setTextColor(orig.currentColor)
+            }
+            tv.setShadowLayer(orig.shadowRadius, orig.shadowDx, orig.shadowDy, orig.shadowColor)
             return
         }
 
-        val active = isViewActive(tv) || orig.isAccentByDefault
-        val color = when {
-            active -> palette.iconActive
-            orig.isSecondaryByDefault -> palette.secondaryText
-            else -> palette.primaryText
+        val selfActive = isSelfActive(tv)
+        val parentActive = isParentActive(tv)
+        val hostUpdatedColor = orig.appliedColors == null || tv.textColors !== orig.appliedColors
+        if (hostUpdatedColor) {
+            // Re-evaluate dynamically whenever the host directly sets a new color on this TextView
+            // (so turning a feature OFF clears any previous chromatic highlight instead of freezing it).
+            orig.hostStaticAccent = (tv.textColors?.isStateful != true) &&
+                !selfActive &&
+                !parentActive &&
+                isChromaticAccentColor(tv.currentTextColor)
         }
-        tv.setTextColor(color)
+
+        val normalColor = if (orig.isSecondaryByDefault) palette.secondaryText else palette.primaryText
+        val forceActive = (!selfActive && parentActive) || orig.hostStaticAccent
+        val targetColors = if (forceActive) {
+            ColorStateList.valueOf(palette.iconActive)
+        } else {
+            buildStatefulColorList(normalColor, palette.iconActive)
+        }
+        orig.appliedColors = targetColors
+        tv.setTextColor(targetColors)
 
         if (palette.needsContrastShadow) {
             tv.setShadowLayer(3.5f, 0f, 1f, palette.shadowColor)
@@ -591,8 +611,9 @@ internal object SidebarAppearance {
         }
 
         // Also tint compound drawables (small icons attached directly to TextView) if present.
+        val activeNow = selfActive || parentActive || orig.hostStaticAccent
         val drawables = tv.compoundDrawablesRelative
-        val iconColor = if (active) palette.iconActive else palette.iconNormal
+        val iconColor = if (activeNow) palette.iconActive else palette.iconNormal
         for (d in drawables) {
             if (d != null && max(d.intrinsicWidth, d.intrinsicHeight) <= dpPx(tv, 40f)) {
                 d.mutate().colorFilter = PorterDuffColorFilter(iconColor, PorterDuff.Mode.SRC_IN)
@@ -608,10 +629,27 @@ internal object SidebarAppearance {
                 tintMode = iv.imageTintMode
             )
         }
-        val active = isViewActive(iv)
-        val tintColor = if (active) palette.iconActive else palette.iconNormal
-        iv.setColorFilter(tintColor, PorterDuff.Mode.SRC_IN)
+        val selfActive = isSelfActive(iv)
+        val parentOnlyActive = !selfActive && isParentActive(iv)
+        iv.clearColorFilter()
+        iv.imageTintMode = PorterDuff.Mode.SRC_IN
+        iv.imageTintList = if (parentOnlyActive) {
+            ColorStateList.valueOf(palette.iconActive)
+        } else {
+            buildStatefulColorList(palette.iconNormal, palette.iconActive)
+        }
     }
+
+    private fun buildStatefulColorList(normal: Int, active: Int): ColorStateList =
+        ColorStateList(
+            arrayOf(
+                intArrayOf(android.R.attr.state_selected),
+                intArrayOf(android.R.attr.state_activated),
+                intArrayOf(android.R.attr.state_checked),
+                intArrayOf()
+            ),
+            intArrayOf(active, active, active, normal)
+        )
 
     private fun shouldTintImageView(iv: ImageView): Boolean {
         val drawable = iv.drawable ?: return false
@@ -645,25 +683,47 @@ internal object SidebarAppearance {
             val idName = runCatching {
                 if (tv.id != View.NO_ID) tv.resources.getResourceEntryName(tv.id) else ""
             }.getOrDefault("")
-            // Title tabs ("游戏工具" / "游戏中心") have transparent background -> should be styled.
-            val bg = tv.background
-            val hasVisibleBg = bg != null && !(bg is ColorDrawable && bg.alpha == 0)
-            if (tv.isChecked && hasVisibleBg && !idName.contains("title")) {
+            if (idName.contains("title")) return false
+            // Always preserve stock colors for Balanced / Wild / Performance mode toggle buttons
+            // (both checked and unchecked states).
+            if (idName.contains("balance") ||
+                idName.contains("performance") ||
+                idName.contains("wild") ||
+                idName.contains("extreme") ||
+                idName.contains("mode") ||
+                isInsidePerformancePanel(tv)
+            ) {
                 return true
             }
-            if (idName.contains("performance") || idName.contains("wild") || idName.contains("extreme")) {
-                if (tv.isChecked) return true
+            val bg = tv.background
+            val hasVisibleBg = bg != null && !(bg is ColorDrawable && bg.alpha == 0)
+            if (tv.isChecked && hasVisibleBg) {
+                return true
             }
         }
         return false
     }
 
-    private fun isViewActive(v: View): Boolean {
+    private fun isInsidePerformancePanel(v: View): Boolean {
+        var cur = v.parent
+        var depth = 0
+        while (cur is View && depth < 6) {
+            if (cur.javaClass.name.endsWith("PerformancePanelViewNew")) return true
+            cur = cur.parent
+            depth++
+        }
+        return false
+    }
+
+    private fun isSelfActive(v: View): Boolean {
         if (v.isSelected || v.isActivated) return true
         if (v is Checkable && v.isChecked) return true
-        val parent = v.parent as? View
-        if (parent != null && (parent.isSelected || parent.isActivated)) return true
         return false
+    }
+
+    private fun isParentActive(v: View): Boolean {
+        val parent = v.parent as? View
+        return parent != null && (parent.isSelected || parent.isActivated)
     }
 
     private fun restoreContainer(root: ViewGroup, panelTheme: PanelTheme?) {
@@ -684,6 +744,8 @@ internal object SidebarAppearance {
             is TextView -> {
                 origTextStyles[view]?.let { orig ->
                     if (restoreColors) {
+                        orig.appliedColors = null
+                        orig.hostStaticAccent = false
                         if (orig.colors != null) view.setTextColor(orig.colors)
                         else view.setTextColor(orig.currentColor)
                         view.setShadowLayer(orig.shadowRadius, orig.shadowDx, orig.shadowDy, orig.shadowColor)

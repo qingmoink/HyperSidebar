@@ -459,6 +459,19 @@ internal object SidebarBackground {
     }
 
     /**
+     * Returns the currently active custom background child view (TextureView
+     * for video or ImageView for static/gallery image), if mounted.
+     */
+    fun activeBackgroundView(root: ViewGroup): View? {
+        val state = states[root] ?: return null
+        val session = state.videoSession
+        if (session != null && !session.released) {
+            return session.textureView
+        }
+        return state.imageView
+    }
+
+    /**
      * Captures a tiny 24x24 software frame from the active video TextureView
      * for dynamic color extraction. Returns null if not yet rendering or detached.
      */

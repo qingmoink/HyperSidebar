@@ -39,7 +39,8 @@ internal enum class BarMaterialStyle(
     val labelEn: String
 ) {
     LightFrosted("轻透磨砂", "Light frosted"),
-    SoftGlass("柔光玻璃", "Soft glass");
+    SoftGlass("柔光玻璃", "Soft glass"),
+    LiquidGlass("液态玻璃", "Liquid glass");
 
     fun label(english: Boolean): String = if (english) labelEn else labelZh
 }

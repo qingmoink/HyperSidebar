@@ -26,6 +26,7 @@ import com.qingmoink.hypersidebar.LogEntryLevel
 import com.qingmoink.hypersidebar.LogOutputLevel
 import com.qingmoink.hypersidebar.ModuleLogger
 import com.qingmoink.hypersidebar.PreviewProvider
+import com.qingmoink.hypersidebar.SidebarMaterialStyle
 import com.qingmoink.hypersidebar.SidebarMetric
 import com.qingmoink.hypersidebar.SidebarStyleMode
 import com.qingmoink.hypersidebar.SidebarTarget
@@ -138,6 +139,8 @@ internal data class RuntimeStatus(
     val systemLoaded: Boolean = false,
     val joyoseScopeEnabled: Boolean = false,
     val joyoseLoaded: Boolean = false,
+    val phoneScopeEnabled: Boolean = false,
+    val phoneLoaded: Boolean = false,
     val error: String? = null
 )
 
@@ -160,6 +163,14 @@ internal class AppController(private val context: Context) {
         private set
     var chartMetric by mutableStateOf(ChartMetric.DEFAULT)
         private set
+    var hideGameHeader by mutableStateOf(false)
+        private set
+    var sidebarMaterial by mutableStateOf(SidebarMaterialStyle.DEFAULT)
+        private set
+    var fullDockCapsule by mutableStateOf(false)
+        private set
+    var landscapeTwoColDock by mutableStateOf(false)
+        private set
     var logOutputLevel by mutableStateOf(LogOutputLevel.DEFAULT)
         private set
     var unlockedFeatures by mutableStateOf<Set<ExclusiveFeature>>(emptySet())
@@ -173,6 +184,12 @@ internal class AppController(private val context: Context) {
     var joyoseScopeEnabled by mutableStateOf(false)
         private set
     var joyoseLoaded by mutableStateOf(false)
+        private set
+    var joyoseFpsBlockedCount by mutableStateOf(PreviewProvider.readJoyoseFpsBlockCount(context))
+        private set
+    var phoneScopeEnabled by mutableStateOf(false)
+        private set
+    var phoneLoaded by mutableStateOf(false)
         private set
     var backgroundEnabled by mutableStateOf(false)
         private set
@@ -574,6 +591,11 @@ internal class AppController(private val context: Context) {
         } else {
             val merged = LinkedHashMap<ExclusiveFeature, FeatureSupportState>(localProbe)
             for ((feature, state) in hostProbe) {
+                if (localProbe[feature] == FeatureSupportState.SUPERSEDED_BY_DSDA &&
+                    state == FeatureSupportState.UNLOCKABLE
+                ) {
+                    continue
+                }
                 merged[feature] = state
             }
             featureStates = merged
@@ -636,6 +658,12 @@ internal class AppController(private val context: Context) {
         visibleMetrics = SidebarMetric.parse(p.getString(ThemePrefs.KEY_VISIBLE_METRICS, null))
         detailedCoreUsage = p.getBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, false)
         chartMetric = ChartMetric.parse(p.getString(ThemePrefs.KEY_CHART_METRIC, null))
+        hideGameHeader = p.getBoolean(ThemePrefs.KEY_HIDE_GAME_HEADER, false)
+        sidebarMaterial = SidebarMaterialStyle.parse(
+            p.getString(ThemePrefs.KEY_SIDEBAR_MATERIAL, null)
+        )
+        fullDockCapsule = p.getBoolean(ThemePrefs.KEY_FULL_DOCK_CAPSULE, false)
+        landscapeTwoColDock = p.getBoolean(ThemePrefs.KEY_LANDSCAPE_TWO_COL_DOCK, false)
         logOutputLevel = LogOutputLevel.parse(p.getString(ThemePrefs.KEY_LOG_LEVEL, null))
         ModuleLogger.outputLevel = logOutputLevel
         val loadedUnlocks = LinkedHashSet<ExclusiveFeature>()
@@ -735,6 +763,10 @@ internal class AppController(private val context: Context) {
             .putString(ThemePrefs.KEY_VISIBLE_METRICS, SidebarMetric.encode(visibleMetrics))
             .putBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, detailedCoreUsage)
             .putString(ThemePrefs.KEY_CHART_METRIC, chartMetric.key)
+            .putBoolean(ThemePrefs.KEY_HIDE_GAME_HEADER, hideGameHeader)
+            .putString(ThemePrefs.KEY_SIDEBAR_MATERIAL, sidebarMaterial.key)
+            .putBoolean(ThemePrefs.KEY_FULL_DOCK_CAPSULE, fullDockCapsule)
+            .putBoolean(ThemePrefs.KEY_LANDSCAPE_TWO_COL_DOCK, landscapeTwoColDock)
             .putString(ThemePrefs.KEY_LOG_LEVEL, logOutputLevel.key)
             .putBoolean(ThemePrefs.KEY_BACKGROUND_ENABLED, backgroundEnabled)
             .putFloat(ThemePrefs.KEY_BACKGROUND_OPACITY, backgroundOpacity)
@@ -773,6 +805,12 @@ internal class AppController(private val context: Context) {
 
     private fun loadLocalPreviews() {
         val local = context.getSharedPreferences(PreviewProvider.CONFIG_PREFS, Context.MODE_PRIVATE)
+        hideGameHeader = local.getBoolean(ThemePrefs.KEY_HIDE_GAME_HEADER, false)
+        sidebarMaterial = SidebarMaterialStyle.parse(
+            local.getString(ThemePrefs.KEY_SIDEBAR_MATERIAL, null)
+        )
+        fullDockCapsule = local.getBoolean(ThemePrefs.KEY_FULL_DOCK_CAPSULE, false)
+        landscapeTwoColDock = local.getBoolean(ThemePrefs.KEY_LANDSCAPE_TWO_COL_DOCK, false)
         backgroundSyncMode = BackgroundSyncMode.parse(
             local.getString(ThemePrefs.KEY_BACKGROUND_SYNC_MODE, null)
         )
@@ -1145,6 +1183,30 @@ internal class AppController(private val context: Context) {
         writePrefs { it.putString(ThemePrefs.KEY_CHART_METRIC, value.key) }
     }
 
+    fun updateHideGameHeader(value: Boolean) {
+        if (hideGameHeader == value) return
+        hideGameHeader = value
+        writePrefs { it.putBoolean(ThemePrefs.KEY_HIDE_GAME_HEADER, value) }
+    }
+
+    fun updateSidebarMaterial(value: SidebarMaterialStyle) {
+        if (sidebarMaterial == value) return
+        sidebarMaterial = value
+        writePrefs { it.putString(ThemePrefs.KEY_SIDEBAR_MATERIAL, value.key) }
+    }
+
+    fun updateFullDockCapsule(value: Boolean) {
+        if (fullDockCapsule == value) return
+        fullDockCapsule = value
+        writePrefs { it.putBoolean(ThemePrefs.KEY_FULL_DOCK_CAPSULE, value) }
+    }
+
+    fun updateLandscapeTwoColDock(value: Boolean) {
+        if (landscapeTwoColDock == value) return
+        landscapeTwoColDock = value
+        writePrefs { it.putBoolean(ThemePrefs.KEY_LANDSCAPE_TWO_COL_DOCK, value) }
+    }
+
     fun updateFeatureUnlock(feature: ExclusiveFeature, value: Boolean) {
         if (featureState(feature) != FeatureSupportState.UNLOCKABLE) return
         val next = LinkedHashSet(unlockedFeatures)
@@ -1236,19 +1298,37 @@ internal class AppController(private val context: Context) {
     suspend fun restartScopeWithRoot(
         packages: Collection<String> = listOf(ThemeEntry.TARGET_PACKAGE, ThemeEntry.JOYOSE_PACKAGE)
     ): Boolean = withContext(Dispatchers.IO) {
-        val allowed = setOf(ThemeEntry.TARGET_PACKAGE, ThemeEntry.JOYOSE_PACKAGE)
+        val allowed = setOf(
+            ThemeEntry.TARGET_PACKAGE,
+            ThemeEntry.JOYOSE_PACKAGE,
+            ThemeEntry.PHONE_PACKAGE
+        )
         val targets = packages.filter { it in allowed }.distinct()
         if (targets.isEmpty()) return@withContext true
-        val cmd = targets.joinToString("; ") { "am force-stop $it" }
+        val cmd = targets.joinToString("; ") { pkg ->
+            if (pkg == ThemeEntry.PHONE_PACKAGE) {
+                "(killall com.android.phone || pkill -x com.android.phone)"
+            } else {
+                "am force-stop $pkg"
+            }
+        }
         val (ok, output) = runRoot(
             command = cmd,
             timeoutSeconds = 20L
         )
         val namesZh = targets.joinToString("、") {
-            if (it == ThemeEntry.JOYOSE_PACKAGE) "Joyose" else "手机管家"
+            when (it) {
+                ThemeEntry.JOYOSE_PACKAGE -> "Joyose"
+                ThemeEntry.PHONE_PACKAGE -> "电话服务"
+                else -> "手机管家"
+            }
         }
         val namesEn = targets.joinToString(" & ") {
-            if (it == ThemeEntry.JOYOSE_PACKAGE) "Joyose" else "Security Center"
+            when (it) {
+                ThemeEntry.JOYOSE_PACKAGE -> "Joyose"
+                ThemeEntry.PHONE_PACKAGE -> "Phone Services"
+                else -> "Security Center"
+            }
         }
         val result = if (ok) {
             ModuleLogger.app(
@@ -2341,6 +2421,10 @@ internal class AppController(private val context: Context) {
                 val nextStyleRev = preferences.getInt(ThemePrefs.KEY_STYLE_REVISION, 0) + 1
                 val editor = preferences.edit()
                     .putString(ThemePrefs.KEY_CHART_METRIC, ChartMetric.DEFAULT.key)
+                    .putBoolean(ThemePrefs.KEY_HIDE_GAME_HEADER, false)
+                    .putString(ThemePrefs.KEY_SIDEBAR_MATERIAL, SidebarMaterialStyle.DEFAULT.key)
+                    .putBoolean(ThemePrefs.KEY_FULL_DOCK_CAPSULE, false)
+                    .putBoolean(ThemePrefs.KEY_LANDSCAPE_TWO_COL_DOCK, false)
                     .putString(
                         ThemePrefs.KEY_VISIBLE_METRICS,
                         SidebarMetric.encode(SidebarMetric.DEFAULT_ENABLED)
@@ -2380,6 +2464,10 @@ internal class AppController(private val context: Context) {
                 editor.apply()
                 withContext(Dispatchers.Main) {
                     chartMetric = ChartMetric.DEFAULT
+                    hideGameHeader = false
+                    sidebarMaterial = SidebarMaterialStyle.DEFAULT
+                    fullDockCapsule = false
+                    landscapeTwoColDock = false
                     visibleMetrics = SidebarMetric.DEFAULT_ENABLED
                     detailedCoreUsage = false
                     backgroundEnabled = false
@@ -2485,6 +2573,7 @@ internal class AppController(private val context: Context) {
                 val scope = TARGET_PACKAGE in scopeList
                 val sysScope = SYSTEM_SCOPE in scopeList || LEGACY_SYSTEM_SCOPE in scopeList
                 val joyoseScope = JOYOSE_PACKAGE in scopeList
+                val phoneScope = PHONE_PACKAGE in scopeList
                 val targets = try {
                     if (svc.apiVersion >= XposedService.API_102) svc.runningTargets else emptyList()
                 } catch (_: Throwable) {
@@ -2504,11 +2593,19 @@ internal class AppController(private val context: Context) {
                     it.processName.startsWith(JOYOSE_PACKAGE) &&
                         it.state == HookedTarget.State.UP_TO_DATE
                 }
+                val phLoaded = targets.any {
+                    it.processName.startsWith(PHONE_PACKAGE) &&
+                        it.state == HookedTarget.State.UP_TO_DATE
+                }
+                val fpsBlocked = PreviewProvider.readJoyoseFpsBlockCount(context)
                 withContext(Dispatchers.Main) {
                     systemScopeEnabled = sysScope
                     systemLoaded = sysLoaded
                     joyoseScopeEnabled = joyoseScope
                     joyoseLoaded = joyLoaded
+                    joyoseFpsBlockedCount = fpsBlocked
+                    phoneScopeEnabled = phoneScope
+                    phoneLoaded = phLoaded
                 }
                 RuntimeStatus(
                     serviceConnected = true,
@@ -2520,7 +2617,9 @@ internal class AppController(private val context: Context) {
                     systemScopeEnabled = sysScope,
                     systemLoaded = sysLoaded,
                     joyoseScopeEnabled = joyoseScope,
-                    joyoseLoaded = joyLoaded
+                    joyoseLoaded = joyLoaded,
+                    phoneScopeEnabled = phoneScope,
+                    phoneLoaded = phLoaded
                 )
             } catch (t: Throwable) {
                 RuntimeStatus(
@@ -2538,6 +2637,7 @@ internal class AppController(private val context: Context) {
     companion object {
         private const val TARGET_PACKAGE = "com.miui.securitycenter"
         private const val JOYOSE_PACKAGE = "com.xiaomi.joyose"
+        private const val PHONE_PACKAGE = "com.android.phone"
         private const val SYSTEM_SCOPE = "system"
         private const val LEGACY_SYSTEM_SCOPE = "android"
     }

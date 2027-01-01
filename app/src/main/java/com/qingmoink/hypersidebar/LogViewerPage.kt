@@ -62,6 +62,7 @@ import com.qingmoink.hypersidebar.ui.LocalBarBlurEnabled
 import com.qingmoink.hypersidebar.ui.barBackdropSource
 import com.qingmoink.hypersidebar.ui.barBlurModifier
 import com.qingmoink.hypersidebar.ui.localized
+import com.qingmoink.hypersidebar.ui.popupSurfaceModifier
 import com.qingmoink.hypersidebar.ui.rememberBarBackdrop
 import com.qingmoink.hypersidebar.ui.tr
 import kotlinx.coroutines.Dispatchers
@@ -85,14 +86,10 @@ import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Back
-import top.yukonga.miuix.kmp.icon.extended.Close
-import top.yukonga.miuix.kmp.icon.extended.Share
-import top.yukonga.miuix.kmp.icon.extended.Tune
-import top.yukonga.miuix.kmp.icon.extended.Update
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.PressFeedbackType
 import top.yukonga.miuix.kmp.utils.overScrollVertical
+import top.yukonga.miuix.kmp.overlay.OverlayCascadingListPopup
 import top.yukonga.miuix.kmp.window.WindowBottomSheet
 import top.yukonga.miuix.kmp.window.WindowCascadingListPopup
 import java.text.SimpleDateFormat
@@ -470,12 +467,24 @@ internal fun LogViewerPage(
                                 }
                             )
                         }
-                        WindowCascadingListPopup(
-                            show = showFilterMenu,
-                            entries = filterMenuEntries,
-                            onDismissRequest = { showFilterMenu = false },
-                            alignment = PopupPositionProvider.Align.TopEnd
-                        )
+                        if (topBackdrop != null) {
+                            OverlayCascadingListPopup(
+                                show = showFilterMenu,
+                                entries = filterMenuEntries,
+                                onDismissRequest = { showFilterMenu = false },
+                                surface = { shape ->
+                                    popupSurfaceModifier(topBackdrop, darkUi, shape)
+                                },
+                                alignment = PopupPositionProvider.Align.TopEnd
+                            )
+                        } else {
+                            WindowCascadingListPopup(
+                                show = showFilterMenu,
+                                entries = filterMenuEntries,
+                                onDismissRequest = { showFilterMenu = false },
+                                alignment = PopupPositionProvider.Align.TopEnd
+                            )
+                        }
                     }
                 }
             )

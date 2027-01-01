@@ -59,6 +59,10 @@ class PreviewProvider : ContentProvider() {
             val platform = extras?.getString(EXTRA_FRC_PLATFORM).orEmpty()
             return RootGpuReader.applyGpuFrcProperties(enable, platform)
         }
+        if (method == METHOD_RECORD_FPS_BLOCK) {
+            val nextCount = incrementJoyoseFpsBlockCount(ctx)
+            return Bundle().apply { putInt(EXTRA_FPS_BLOCK_COUNT, nextCount) }
+        }
         if (method == METHOD_REPORT_NATIVE_FEATURES) {
             if (extras != null) {
                 val editor = ctx.getSharedPreferences(NATIVE_FEATURES_PREFS, Context.MODE_PRIVATE).edit()
@@ -92,6 +96,22 @@ class PreviewProvider : ContentProvider() {
             putString(
                 ThemePrefs.KEY_CHART_METRIC,
                 prefs.getString(ThemePrefs.KEY_CHART_METRIC, ChartMetric.DEFAULT.key)
+            )
+            putBoolean(
+                ThemePrefs.KEY_HIDE_GAME_HEADER,
+                prefs.getBoolean(ThemePrefs.KEY_HIDE_GAME_HEADER, false)
+            )
+            putString(
+                ThemePrefs.KEY_SIDEBAR_MATERIAL,
+                prefs.getString(ThemePrefs.KEY_SIDEBAR_MATERIAL, SidebarMaterialStyle.DEFAULT.key)
+            )
+            putBoolean(
+                ThemePrefs.KEY_FULL_DOCK_CAPSULE,
+                prefs.getBoolean(ThemePrefs.KEY_FULL_DOCK_CAPSULE, false)
+            )
+            putBoolean(
+                ThemePrefs.KEY_LANDSCAPE_TWO_COL_DOCK,
+                prefs.getBoolean(ThemePrefs.KEY_LANDSCAPE_TWO_COL_DOCK, false)
             )
             putString(
                 ThemePrefs.KEY_LOG_LEVEL,
@@ -386,7 +406,7 @@ class PreviewProvider : ContentProvider() {
             return true
         }
         val pm = ctx.packageManager
-        for (pkg in arrayOf("com.miui.securitycenter", "com.xiaomi.joyose")) {
+        for (pkg in arrayOf("com.miui.securitycenter", "com.xiaomi.joyose", "com.android.phone")) {
             val uid = runCatching { pm.getPackageUid(pkg, 0) }.getOrNull()
             if (uid != null && caller == uid) return true
         }
@@ -398,12 +418,16 @@ class PreviewProvider : ContentProvider() {
         const val PREFS = "captured_sidebar_meta"
         const val CONFIG_PREFS = "live_module_config"
         const val NATIVE_FEATURES_PREFS = "host_native_features"
+        const val JOYOSE_FPS_STATS_PREFS = "joyose_fps_stats"
+        const val KEY_FPS_BLOCKED_COUNT = "blocked_count"
         const val KEY_NATIVE_FINGERPRINT = "_fingerprint"
         const val METHOD_GET_CONFIG = "get_config"
         const val METHOD_APPEND_XPOSED_LOGS = "append_xposed_logs"
         const val METHOD_REPORT_NATIVE_FEATURES = "report_native_features"
         const val METHOD_READ_GPU_ROOT = "read_gpu_root"
         const val METHOD_SET_GPU_FRC_ROOT = "set_gpu_frc_root"
+        const val METHOD_RECORD_FPS_BLOCK = "record_fps_block"
+        const val EXTRA_FPS_BLOCK_COUNT = "fps_block_count"
         const val EXTRA_LOG_LINES = "log_lines"
         const val EXTRA_GPU_OK = "gpu_ok"
         const val EXTRA_GPU_PERCENT = "gpu_percent"
@@ -422,6 +446,21 @@ class PreviewProvider : ContentProvider() {
             File(File(context.filesDir, CAPTURE_DIR), "sidebar_$kind.png")
 
         internal fun stateKey(feature: ExclusiveFeature): String = "state_${feature.prefKey}"
+
+        private val fpsBlockLock = Any()
+
+        internal fun readJoyoseFpsBlockCount(context: Context): Int = synchronized(fpsBlockLock) {
+            context.getSharedPreferences(JOYOSE_FPS_STATS_PREFS, Context.MODE_PRIVATE)
+                .getInt(KEY_FPS_BLOCKED_COUNT, 0)
+                .coerceAtLeast(0)
+        }
+
+        internal fun incrementJoyoseFpsBlockCount(context: Context): Int = synchronized(fpsBlockLock) {
+            val prefs = context.getSharedPreferences(JOYOSE_FPS_STATS_PREFS, Context.MODE_PRIVATE)
+            val next = prefs.getInt(KEY_FPS_BLOCKED_COUNT, 0).coerceAtLeast(0) + 1
+            prefs.edit().putInt(KEY_FPS_BLOCKED_COUNT, next).apply()
+            next
+        }
 
         internal fun readHostFeatureStates(context: Context): Map<ExclusiveFeature, FeatureSupportState>? {
             val prefs = context.getSharedPreferences(NATIVE_FEATURES_PREFS, Context.MODE_PRIVATE)
