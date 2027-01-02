@@ -14,6 +14,7 @@
 
     <queries>
         <package android:name="com.miui.securitycenter" />
+        <package android:name="com.miui.securityadd" />
         <package android:name="com.xiaomi.macro" />
         <package android:name="com.xiaomi.joyose" />
         <package android:name="com.android.phone" />
@@ -29,6 +30,7 @@
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity
             android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

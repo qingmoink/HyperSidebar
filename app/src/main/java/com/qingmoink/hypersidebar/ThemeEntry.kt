@@ -456,37 +456,50 @@ class ThemeEntry : XposedModule() {
     @Volatile
     private var inPhone = false
     @Volatile
+    private var inSecurityAdd = false
+    @Volatile
     private var hostAppContext: Context? = null
     @Volatile
     private var lastSystemPrefsAttemptMs = 0L
     private val systemPrefsLock = Any()
+
+    private fun isSystemFeatureUnlocked(prefKey: String, feature: ExclusiveFeature): Boolean {
+        if (remotePrefs == null) {
+            synchronized(systemPrefsLock) {
+                if (remotePrefs == null) {
+                    val now = android.os.SystemClock.uptimeMillis()
+                    if (now - lastSystemPrefsAttemptMs >= 5_000L) {
+                        lastSystemPrefsAttemptMs = now
+                        initRemotePreferences()
+                    }
+                }
+            }
+        }
+        val p = remotePrefs
+        return if (p != null) {
+            val enabled = runCatching { p.getBoolean(ThemePrefs.KEY_ENABLED, true) }.getOrDefault(themeEnabled)
+            val flag = runCatching { p.getBoolean(prefKey, false) }.getOrDefault(feature in unlockedFeatures)
+            enabled && flag
+        } else {
+            themeEnabled && (feature in unlockedFeatures)
+        }
+    }
 
     override fun onSystemServerStarting(param: XposedModuleInterface.SystemServerStartingParam) {
         inSystemServer = true
         // Never call getRemotePreferences() synchronously during system_server early boot;
         // initialize lazily on first hook callback once system services & LSPosed are ready.
         GameAudioWhitelistHook.install(this, param.classLoader) {
-            if (remotePrefs == null) {
-                synchronized(systemPrefsLock) {
-                    if (remotePrefs == null) {
-                        val now = android.os.SystemClock.uptimeMillis()
-                        if (now - lastSystemPrefsAttemptMs >= 5_000L) {
-                            lastSystemPrefsAttemptMs = now
-                            initRemotePreferences()
-                        }
-                    }
-                }
-            }
-            val p = remotePrefs
-            if (p != null) {
-                val enabled = runCatching { p.getBoolean(ThemePrefs.KEY_ENABLED, true) }.getOrDefault(themeEnabled)
-                val wl = runCatching {
-                    p.getBoolean(ThemePrefs.KEY_UNLOCK_GAME_AUDIO_WHITELIST, false)
-                }.getOrDefault(ExclusiveFeature.GAME_AUDIO_WHITELIST in unlockedFeatures)
-                enabled && wl
-            } else {
-                themeEnabled && (ExclusiveFeature.GAME_AUDIO_WHITELIST in unlockedFeatures)
-            }
+            isSystemFeatureUnlocked(
+                ThemePrefs.KEY_UNLOCK_GAME_AUDIO_WHITELIST,
+                ExclusiveFeature.GAME_AUDIO_WHITELIST
+            )
+        }
+        FreeformBlacklistHook.installInSystemServer(this, param.classLoader) {
+            isSystemFeatureUnlocked(
+                ThemePrefs.KEY_UNLOCK_OTHER_FREEFORM_BLACKLIST,
+                ExclusiveFeature.OTHER_FREEFORM_BLACKLIST
+            )
         }
     }
 
@@ -497,6 +510,7 @@ class ThemeEntry : XposedModule() {
             JoyoseGpuHook.install(
                 xposed = this,
                 classLoader = param.classLoader,
+                isGpuTunerEnabled = { isUnlocked(ExclusiveFeature.GAME_GPU_TUNER) },
                 isUpqEnabled = { isUnlocked(ExclusiveFeature.GAME_UPQ) },
                 isVrsEnabled = { isUnlocked(ExclusiveFeature.GAME_VRS) },
                 isGpuFrcEnabled = { isUnlocked(ExclusiveFeature.GAME_GPU_FRC) }
@@ -519,9 +533,30 @@ class ThemeEntry : XposedModule() {
             )
             return
         }
+        if (param.packageName == SECURITY_ADD_PACKAGE) {
+            inSecurityAdd = true
+            initRemotePreferences()
+            GameAddSystemAppsHook.installInSecurityAdd(
+                xposed = this,
+                classLoader = param.classLoader,
+                isEnabled = { isUnlocked(ExclusiveFeature.GAME_ADD_SYSTEM_APPS) }
+            )
+            return
+        }
         if (param.packageName != TARGET_PACKAGE) return
         initRemotePreferences()
         installFeatureUnlockHooks(param.classLoader)
+        GameAddSystemAppsHook.install(
+            xposed = this,
+            classLoader = param.classLoader,
+            apkPath = param.applicationInfo.sourceDir,
+            isEnabled = { isUnlocked(ExclusiveFeature.GAME_ADD_SYSTEM_APPS) }
+        )
+        FreeformBlacklistHook.installInSecurityCenter(
+            xposed = this,
+            classLoader = param.classLoader,
+            isUnlockEnabled = { isUnlocked(ExclusiveFeature.OTHER_FREEFORM_BLACKLIST) }
+        )
         installHostNativeProbeHook(param.classLoader)
 
         val contentClass = try {
@@ -586,7 +621,7 @@ class ThemeEntry : XposedModule() {
             remotePrefs = prefs
             themeEnabled = prefs.getBoolean(ThemePrefs.KEY_ENABLED, true)
             unlockedFeatures = readUnlockedFeatures(prefs)
-            if (!inSystemServer && !inJoyose && !inPhone) {
+            if (!inSystemServer && !inJoyose && !inPhone && !inSecurityAdd) {
                 visibleMetrics = SidebarMetric.parse(prefs.getString(ThemePrefs.KEY_VISIBLE_METRICS, null))
                 detailedCoreUsage = prefs.getBoolean(ThemePrefs.KEY_DETAILED_CORE_USAGE, false)
                 chartMetric = ChartMetric.parse(prefs.getString(ThemePrefs.KEY_CHART_METRIC, null))
@@ -603,19 +638,26 @@ class ThemeEntry : XposedModule() {
                 if (inSystemServer) {
                     if (key == null ||
                         key == ThemePrefs.KEY_ENABLED ||
-                        key == ThemePrefs.KEY_UNLOCK_GAME_AUDIO_WHITELIST
+                        key == ThemePrefs.KEY_UNLOCK_GAME_AUDIO_WHITELIST ||
+                        key == ThemePrefs.KEY_UNLOCK_OTHER_FREEFORM_BLACKLIST
                     ) {
                         themeEnabled = p.getBoolean(ThemePrefs.KEY_ENABLED, true)
                         unlockedFeatures = readUnlockedFeatures(p)
-                        GameAudioWhitelistHook.onUnlockStateChanged(
-                            themeEnabled && (ExclusiveFeature.GAME_AUDIO_WHITELIST in unlockedFeatures)
-                        )
+                        if (key == null ||
+                            key == ThemePrefs.KEY_ENABLED ||
+                            key == ThemePrefs.KEY_UNLOCK_GAME_AUDIO_WHITELIST
+                        ) {
+                            GameAudioWhitelistHook.onUnlockStateChanged(
+                                themeEnabled && (ExclusiveFeature.GAME_AUDIO_WHITELIST in unlockedFeatures)
+                            )
+                        }
                     }
                     return@OnSharedPreferenceChangeListener
                 }
                 if (inJoyose) {
                     if (key == null ||
                         key == ThemePrefs.KEY_ENABLED ||
+                        key == ThemePrefs.KEY_UNLOCK_GAME_GPU_TUNER ||
                         key == ThemePrefs.KEY_UNLOCK_GAME_UPQ ||
                         key == ThemePrefs.KEY_UNLOCK_GAME_VRS ||
                         key == ThemePrefs.KEY_UNLOCK_GAME_GPU_FRC ||
@@ -644,6 +686,16 @@ class ThemeEntry : XposedModule() {
                         PhoneSecondarySimHook.onUnlockStateChanged(
                             isUnlocked(ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM)
                         )
+                    }
+                    return@OnSharedPreferenceChangeListener
+                }
+                if (inSecurityAdd) {
+                    if (key == null ||
+                        key == ThemePrefs.KEY_ENABLED ||
+                        key == ThemePrefs.KEY_UNLOCK_GAME_ADD_SYSTEM_APPS
+                    ) {
+                        themeEnabled = p.getBoolean(ThemePrefs.KEY_ENABLED, true)
+                        unlockedFeatures = readUnlockedFeatures(p)
                     }
                     return@OnSharedPreferenceChangeListener
                 }
@@ -1171,9 +1223,9 @@ class ThemeEntry : XposedModule() {
             }.onFailure { skippedHooks.add("Spatializer") }
         }
 
-        // 7. UPQ cooler check bypass (obfuscation-proof via Settings.Global MI_COOLER_BT_STATUS),
+        // 7. UPQ cooler check bypass & GPUTUNER_SWITCH unlock (Settings.Global),
         //    GpuUPQModeUtils game eligibility, AND IGPUTunerInterface$Stub$Proxy (AIDL client-side
-        //    fallback so UPQ/VRS work even if Joyose's internal Stub class shifted or was not hooked).
+        //    fallback so GPU Tuner / UPQ / VRS work even if Joyose's internal Stub class shifted).
         runCatching {
             val getGlobal = android.provider.Settings.Global::class.java.getMethod(
                 "getString",
@@ -1182,17 +1234,53 @@ class ThemeEntry : XposedModule() {
             )
             hook(getGlobal)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .setId("hgt-perftheme/feature-unlock-upq-cooler-setting")
+                .setId("hgt-perftheme/feature-unlock-global-settings")
                 .intercept(XposedInterface.Hooker { chain ->
-                    if (chain.args.getOrNull(1) == "MI_COOLER_BT_STATUS" &&
-                        isUnlocked(ExclusiveFeature.GAME_UPQ)
-                    ) {
-                        return@Hooker "1"
+                    if (probingNative.get() != true) {
+                        when (chain.args.getOrNull(1)) {
+                            "MI_COOLER_BT_STATUS" -> if (isUnlocked(ExclusiveFeature.GAME_UPQ)) {
+                                return@Hooker "1"
+                            }
+                            ThemePrefs.SETTING_GPU_TUNER_SWITCH -> if (
+                                isUnlocked(ExclusiveFeature.GAME_GPU_TUNER) ||
+                                isUnlocked(ExclusiveFeature.GAME_VRS)
+                            ) {
+                                return@Hooker "true"
+                            }
+                        }
                     }
                     chain.proceed()
                 })
-            okHooks.add("UPQCoolerSetting")
-        }.onFailure { skippedHooks.add("UPQCoolerSetting") }
+            runCatching {
+                val getGlobalForUser = android.provider.Settings.Global::class.java.getDeclaredMethod(
+                    "getStringForUser",
+                    android.content.ContentResolver::class.java,
+                    String::class.java,
+                    Int::class.javaPrimitiveType
+                )
+                getGlobalForUser.isAccessible = true
+                hook(getGlobalForUser)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/feature-unlock-global-settings-user")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        if (probingNative.get() != true) {
+                            when (chain.args.getOrNull(1)) {
+                                "MI_COOLER_BT_STATUS" -> if (isUnlocked(ExclusiveFeature.GAME_UPQ)) {
+                                    return@Hooker "1"
+                                }
+                                ThemePrefs.SETTING_GPU_TUNER_SWITCH -> if (
+                                    isUnlocked(ExclusiveFeature.GAME_GPU_TUNER) ||
+                                    isUnlocked(ExclusiveFeature.GAME_VRS)
+                                ) {
+                                    return@Hooker "true"
+                                }
+                            }
+                        }
+                        chain.proceed()
+                    })
+            }
+            okHooks.add("GlobalSettings")
+        }.onFailure { skippedHooks.add("GlobalSettings") }
 
         runCatching {
             val proxyClass = listOf(
@@ -1208,7 +1296,8 @@ class ThemeEntry : XposedModule() {
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .setId("hgt-perftheme/sc-gputuner-proxy-support")
                     .intercept(XposedInterface.Hooker { chain ->
-                        if (isUnlocked(ExclusiveFeature.GAME_UPQ) ||
+                        if (isUnlocked(ExclusiveFeature.GAME_GPU_TUNER) ||
+                            isUnlocked(ExclusiveFeature.GAME_UPQ) ||
                             isUnlocked(ExclusiveFeature.GAME_VRS)
                         ) {
                             return@Hooker true
@@ -2847,6 +2936,7 @@ class ThemeEntry : XposedModule() {
     companion object {
         const val TAG = "HGT-PerfTheme"
         const val TARGET_PACKAGE = "com.miui.securitycenter"
+        const val SECURITY_ADD_PACKAGE = "com.miui.securityadd"
         const val JOYOSE_PACKAGE = "com.xiaomi.joyose"
         const val PHONE_PACKAGE = "com.android.phone"
         const val DOCK_TYPE_GAME = 1

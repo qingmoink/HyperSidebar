@@ -28,6 +28,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -90,6 +91,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -382,7 +384,7 @@ private fun PerfThemeApp(
     onLanguageChange: (AppLanguage) -> Unit
 ) {
     val context = LocalContext.current
-    val controller = remember { AppController(context.applicationContext) }
+    val controller = remember { AppController.getInstance(context) }
     val updateManager = rememberUpdateManager()
     val scope = rememberCoroutineScope()
     var runtimeRefresh by remember { mutableStateOf(0) }
@@ -607,14 +609,33 @@ private fun PerfThemeApp(
         }
     }
 
-    val runtime by produceState(
-        initialValue = RuntimeStatus(serviceConnected = false),
-        controller.service,
-        runtimeRefresh
-    ) {
+    var runtime by remember {
+        mutableStateOf(RuntimeStatus(serviceConnected = controller.service != null))
+    }
+    var runtimeRefreshing by remember { mutableStateOf(false) }
+    var runtimeRefreshedTick by remember { mutableStateOf(0) }
+    LaunchedEffect(controller.service, runtimeRefresh) {
         while (true) {
-            value = controller.inspectRuntime()
+            runtime = controller.inspectRuntime()
             delay(2000L)
+        }
+    }
+    fun triggerManualRuntimeRefresh() {
+        if (runtimeRefreshing) return
+        runtimeRefreshing = true
+        scope.launch {
+            val startedAt = android.os.SystemClock.uptimeMillis()
+            try {
+                runtime = controller.refreshStatus()
+            } finally {
+                val elapsed = android.os.SystemClock.uptimeMillis() - startedAt
+                if (elapsed < 360L) {
+                    delay(360L - elapsed)
+                }
+                runtimeRefreshing = false
+                runtimeRefreshedTick++
+                runtimeRefresh++
+            }
         }
     }
 
@@ -1009,10 +1030,13 @@ private fun PerfThemeApp(
                     HomePage(
                         controller = controller,
                         runtime = runtime,
+                        runtimeRefreshing = runtimeRefreshing,
+                        runtimeRefreshedTick = runtimeRefreshedTick,
                         cardColors = cardColors,
                         contentPadding = padding,
-                        scrollBehavior = behavior
-                    ) { runtimeRefresh++ }
+                        scrollBehavior = behavior,
+                        onRefreshRuntime = { triggerManualRuntimeRefresh() }
+                    )
                 }
                 1 -> PageScaffold(
                     title = tr("设置", "Settings"),
@@ -1240,6 +1264,9 @@ private fun PerfThemeApp(
             RestartDialogState.Confirm -> {
                 val restartTargets = buildList {
                     add(tr("手机管家", "Security Center") to ThemeEntry.TARGET_PACKAGE)
+                    if (controller.securityAddScopeEnabled || controller.securityAddInstalled) {
+                        add(tr("系统服务组件", "System Service Plugin") to ThemeEntry.SECURITY_ADD_PACKAGE)
+                    }
                     if (controller.joyoseScopeEnabled ||
                         runCatching {
                             context.packageManager.getPackageInfo(ThemeEntry.JOYOSE_PACKAGE, 0)
@@ -1532,6 +1559,8 @@ private fun isBetaVersion(): Boolean {
 private fun HomePage(
     controller: AppController,
     runtime: RuntimeStatus,
+    runtimeRefreshing: Boolean,
+    runtimeRefreshedTick: Int,
     cardColors: top.yukonga.miuix.kmp.basic.CardColors,
     contentPadding: PaddingValues,
     scrollBehavior: ScrollBehavior,
@@ -1555,7 +1584,13 @@ private fun HomePage(
                     BetaNoticeCard()
                     Spacer(Modifier.height(12.dp))
                 }
-                RuntimeCard(runtime, controller.enabled, onRefreshRuntime)
+                RuntimeCard(
+                    runtime = runtime,
+                    themeEnabled = controller.enabled,
+                    isRefreshing = runtimeRefreshing,
+                    refreshedTick = runtimeRefreshedTick,
+                    onRefresh = onRefreshRuntime
+                )
                 Spacer(Modifier.height(12.dp))
                 SmallTitle(
                     text = tr("设备信息", "Device information"),
@@ -1603,8 +1638,25 @@ private fun CircleExclamationIcon(
 private fun RuntimeCard(
     runtime: RuntimeStatus,
     themeEnabled: Boolean,
+    isRefreshing: Boolean,
+    refreshedTick: Int,
     onRefresh: () -> Unit
 ) {
+    val haptic = LocalHapticFeedback.current
+    var spinCount by remember { mutableStateOf(0) }
+    var showRefreshedLabel by remember { mutableStateOf(false) }
+    LaunchedEffect(refreshedTick) {
+        if (refreshedTick > 0) {
+            showRefreshedLabel = true
+            delay(1400L)
+            showRefreshedLabel = false
+        }
+    }
+    val spinRotation by animateFloatAsState(
+        targetValue = spinCount * 360f,
+        animationSpec = tween(durationMillis = 480),
+        label = "runtimeCardRefreshSpin"
+    )
     val loaded = runtime.targetLoaded
     val connected = runtime.serviceConnected
     val darkUi = LocalPerfDark.current
@@ -1685,7 +1737,11 @@ private fun RuntimeCard(
                 color = background,
                 contentColor = contentColor
             ),
-            onClick = onRefresh,
+            onClick = {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                spinCount++
+                onRefresh()
+            },
             showIndication = true,
             pressFeedbackType = PressFeedbackType.Tilt
         ) {
@@ -1715,13 +1771,41 @@ private fun RuntimeCard(
                         )
                     }
                 }
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 14.dp, end = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    val statusHint = when {
+                        isRefreshing -> tr("刷新中…", "Refreshing…")
+                        showRefreshedLabel -> tr("已刷新", "Refreshed")
+                        else -> null
+                    }
+                    if (statusHint != null) {
+                        Text(
+                            text = statusHint,
+                            fontSize = 12.sp,
+                            color = contentColor.copy(alpha = 0.72f)
+                        )
+                    }
+                    Icon(
+                        imageVector = MiuixIcons.Refresh,
+                        contentDescription = tr("刷新状态", "Refresh status"),
+                        modifier = Modifier
+                            .size(18.dp)
+                            .graphicsLayer { rotationZ = spinRotation },
+                        tint = contentColor.copy(alpha = if (isRefreshing) 0.9f else 0.58f)
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(16.dp, 14.dp),
                     contentAlignment = Alignment.TopStart
                 ) {
-                    Column(modifier = Modifier.padding(end = 64.dp)) {
+                    Column(modifier = Modifier.padding(end = 72.dp)) {
                         Text(
                             text = title,
                             fontSize = 22.sp,
@@ -1961,13 +2045,13 @@ private fun SettingsPage(
                         title = tr("解锁限定功能", "Unlock exclusive features"),
                         summary = if (unlockedCount > 0) {
                             tr(
-                                "已启用 $unlockedCount 项解锁 · 游戏工具箱与视频工具箱",
-                                "$unlockedCount unlocked · Game Toolbox & Video Toolbox"
+                                "已启用 $unlockedCount 项解锁 · 游戏工具箱、视频工具箱与其他",
+                                "$unlockedCount unlocked · Game Toolbox, Video Toolbox & more"
                             )
                         } else {
                             tr(
-                                "游戏工具箱与视频工具箱机型限定功能",
-                                "Device-exclusive features for Game & Video Toolbox"
+                                "游戏工具箱、视频工具箱与其他机型限定功能",
+                                "Device-exclusive features for Game, Video Toolbox & more"
                             )
                         },
                         onClick = onOpenFeatureUnlock
@@ -2504,6 +2588,11 @@ private fun exclusiveFeatureTitle(feature: ExclusiveFeature, english: Boolean): 
     } else {
         "解锁游戏沉浸声白名单"
     }
+    ExclusiveFeature.GAME_GPU_TUNER -> if (english) {
+        "Unlock GPU settings"
+    } else {
+        "解锁 GPU 设置"
+    }
     ExclusiveFeature.GAME_UPQ -> if (english) {
         "Unlock UPQ ultra-clear rendering"
     } else {
@@ -2534,6 +2623,7 @@ private fun exclusiveFeatureTitle(feature: ExclusiveFeature, english: Boolean): 
     ExclusiveFeature.GAME_HANGUP -> if (english) "Screen-off gaming" else "息屏挂机"
     ExclusiveFeature.GAME_WIFI_LOW_LATENCY -> if (english) "Wi-Fi low latency" else "Wi-Fi 低延迟"
     ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM -> if (english) "Disable secondary SIM" else "屏蔽副卡"
+    ExclusiveFeature.GAME_ADD_SYSTEM_APPS -> if (english) "Allow adding system apps" else "允许添加系统应用"
     ExclusiveFeature.VTB_HANGUP -> if (english) "Screen-off playback" else "息屏听剧"
     ExclusiveFeature.VTB_DISPLAY_STYLE -> if (english) "Style" else "影像风格"
     ExclusiveFeature.VTB_FULL_DISPLAY_STYLE -> if (english) "Full display styles" else "完整影像风格"
@@ -2552,6 +2642,11 @@ private fun exclusiveFeatureTitle(feature: ExclusiveFeature, english: Boolean): 
         "解锁头部追踪耳机白名单"
     }
     ExclusiveFeature.VTB_AUDIO_SURROUND_VOCAL -> if (english) "Surround & vocal enhancement" else "环绕与人声"
+    ExclusiveFeature.OTHER_FREEFORM_BLACKLIST -> if (english) {
+        "Remove freeform app blacklist"
+    } else {
+        "解除小窗应用黑名单"
+    }
 }
 
 private fun exclusiveFeatureHardwareUnsupportedSummary(
@@ -2567,6 +2662,11 @@ private fun exclusiveFeatureHardwareUnsupportedSummary(
         "Game audio effect engine not found on this device"
     } else {
         "当前设备不支持游戏沉浸声引擎"
+    }
+    ExclusiveFeature.GAME_GPU_TUNER -> if (english) {
+        "Joyose service not found on this device"
+    } else {
+        "当前设备未安装 Joyose 服务，不支持"
     }
     ExclusiveFeature.GAME_UPQ -> if (english) {
         "Joyose GPU Tuner service not found on this device"
@@ -2628,140 +2728,218 @@ private fun exclusiveFeatureHardwareUnsupportedSummary(
 
 private fun exclusiveFeatureSummary(feature: ExclusiveFeature, english: Boolean): String = when (feature) {
     ExclusiveFeature.GAME_GUNSIGHT -> if (english) {
-        "Unlock Game Turbo crosshair overlay (restart scope to apply)"
+        "Unlock Game Turbo crosshair overlay; restart required"
     } else {
-        "解锁游戏工具箱准星辅助浮窗，重启作用域后生效"
+        "解锁游戏工具箱准星辅助浮窗，重启生效"
     }
     ExclusiveFeature.GAME_MACRO_BLACKLIST -> if (english) {
-        "Bypass local & cloud app blacklists for Auto Combo; takes effect immediately"
+        "Bypass local & cloud blacklists for Auto Combo; takes effect immediately"
     } else {
-        "解除自动连招本地及云控游戏黑名单（如王者、LOLM 等），即时生效"
+        "解除自动连招本地及云控游戏黑名单，即时生效"
     }
     ExclusiveFeature.GAME_AUDIO_WHITELIST -> if (english) {
-        "Bypass Game Immersive Sound (incl. BOSE) whitelist; reboot required"
+        "Bypass Game Immersive Sound whitelist; enable System Framework & reboot"
     } else {
-        "解除游戏沉浸声（含 BOSE 调音）白名单限制，需重启手机生效"
+        "解除游戏沉浸声白名单限制，需勾选系统框架并重启手机生效"
+    }
+    ExclusiveFeature.GAME_GPU_TUNER -> if (english) {
+        "Adds game GPU settings to the bottom center of Game Space when enabled"
+    } else {
+        "开启后「游戏空间」的底部中间增加游戏 GPU 相关设置"
     }
     ExclusiveFeature.GAME_UPQ -> if (english) {
-        "Bypass UPQ device & cooler limits (Genshin & HSR only); restart Security Center & Joyose"
+        "Bypass UPQ device & cooler limits (Genshin & HSR only); enable Joyose scope"
     } else {
-        "解除 UPQ 极清渲染机型与背夹限制（仅原神、星铁可用），需重启手机管家与 Joyose 生效"
+        "解除 UPQ 机型与背夹限制（仅原神、星铁可用），需勾选 Joyose 作用域"
     }
     ExclusiveFeature.GAME_VRS -> if (english) {
-        "Unlock GPU custom panel & VRS whitelist (Snapdragon/MediaTek); restart Security Center & Joyose"
+        "Unlock GPU custom panel & VRS whitelist; enable Joyose scope"
     } else {
-        "开放 GPU 自定义与 VRS 白名单（适用未原生开启的骁龙/天玑），需重启手机管家与 Joyose 生效"
+        "开放 GPU 自定义与 VRS 白名单，需勾选 Joyose 作用域"
     }
     ExclusiveFeature.GAME_GPU_FRC -> if (english) {
-        "Enable Qualcomm GFRC hardware AI frame interpolation (for gpp_app_list games like Genshin & HSR); restart Security Center & Joyose"
+        "Unlock Qualcomm GFRC hardware AI FRC (whitelisted games only); enable Joyose scope"
     } else {
-        "解锁高通 GFRC 硬件级 AI 插帧（适用系统白名单游戏：原神、星铁等），需重启手机管家与 Joyose 生效"
+        "解锁高通 GFRC 硬件级 AI 插帧（仅系统白名单游戏可用），需勾选 Joyose 作用域"
     }
     ExclusiveFeature.GAME_NO_CLOUD_FPS_LIMIT -> if (english) {
-        "Block Joyose cloud/thermal dynamic FPS throttling & clear limit nodes (enable Joyose in LSPosed)"
+        "Block Joyose cloud dynamic FPS throttling; enable Joyose scope"
     } else {
-        "拦截 Joyose 云控动态降帧并清空限帧节点，需在 LSPosed 勾选 Joyose 作用域"
+        "拦截 Joyose 云控动态降帧，需勾选 Joyose 作用域"
     }
     ExclusiveFeature.GAME_GYRO_BOOST -> if (english) {
-        "Unlock high-rate gyroscope boost for supported FPS games (restart scope)"
+        "Unlock Game Turbo gyroscope boost (supported games only); restart required"
     } else {
-        "解锁游戏工具箱陀螺仪加速入口（适用于支持陀螺仪的射击游戏），重启作用域后生效"
+        "解锁游戏工具箱陀螺仪加速（仅支持陀螺仪的游戏可用），重启生效"
     }
     ExclusiveFeature.GAME_HDR -> if (english) {
-        "Unlock Game Turbo display styles (Vivid/Bright/Bright & Vivid) and Game HDR mode (restart scope)"
+        "Unlock Game Turbo display styles and Game HDR mode; restart required"
     } else {
-        "解锁游戏画面风格（鲜艳/明亮/明艳）及游戏 HDR 画面模式，重启作用域后生效"
+        "解锁游戏画面风格及游戏 HDR 模式，重启生效"
     }
     ExclusiveFeature.GAME_WILD_BOOST -> if (english) {
-        "Unlock Wild Boost / performance mode and bypass region restrictions (restart scope)"
+        "Unlock Wild Boost and bypass region restrictions; restart required"
     } else {
-        "解锁狂暴引擎/狂暴模式并解除地区白名单限制，重启作用域后生效"
+        "解锁狂暴引擎并解除地区白名单限制，重启生效"
     }
     ExclusiveFeature.GAME_HANGUP -> if (english) {
-        "Restore screen-off gaming hangup entry in Game Turbo (restart scope to apply)"
+        "Restore screen-off gaming hangup entry; restart required"
     } else {
-        "恢复游戏工具箱息屏挂机入口，重启作用域后生效"
+        "恢复游戏工具箱息屏挂机入口，重启生效"
     }
     ExclusiveFeature.GAME_WIFI_LOW_LATENCY -> if (english) {
-        "Unlock Wi-Fi low-latency mode and network RPS optimization (restart scope)"
+        "Unlock Wi-Fi low-latency mode and network optimization; restart required"
     } else {
-        "解锁 Wi-Fi 低延迟模式与网络 RPS 调度优化，重启作用域后生效"
+        "解锁 Wi-Fi 低延迟与网络调度优化，重启生效"
     }
     ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM -> if (english) {
-        "Disable secondary SIM on mobile data (enable Phone Services in LSPosed; turn off Smart Dual-SIM)"
+        "Disable secondary SIM on mobile data (Smart Dual-SIM off); enable Phone Services scope"
     } else {
-        "解锁游戏时屏蔽副卡（需在 LSPosed 勾选电话服务作用域，仅移动网络且关闭智能双卡时生效）"
+        "移动网络游戏且关闭智能双卡时屏蔽副卡，需勾选电话服务作用域"
+    }
+    ExclusiveFeature.GAME_ADD_SYSTEM_APPS -> if (english) {
+        "Allow adding system apps in Game Space; takes effect immediately"
+    } else {
+        "允许在游戏空间添加系统应用，即时生效"
     }
     ExclusiveFeature.VTB_HANGUP -> if (english) {
-        "Restore screen-off audio playback in Video Toolbox (restart scope to apply)"
+        "Restore screen-off playback entry; restart required"
     } else {
-        "恢复视频工具箱息屏听剧入口，重启作用域后生效"
+        "恢复视频工具箱息屏听剧入口，重启生效"
     }
     ExclusiveFeature.VTB_DISPLAY_STYLE -> if (english) {
-        "Unlock Video Toolbox display style filters (restart scope to apply)"
+        "Unlock Video Toolbox display style filters; restart required"
     } else {
-        "解锁视频工具箱影像风格滤镜，重启作用域后生效"
+        "解锁视频工具箱影像风格滤镜，重启生效"
     }
     ExclusiveFeature.VTB_FULL_DISPLAY_STYLE -> if (english) {
-        "Disable OS3 simplified color mode to restore all 12 video style filters (restart scope)"
+        "Restore all 12 video display style filters; restart required"
     } else {
-        "解除系统精简色彩模式限制，恢复全部 12 种视频影像风格滤镜，重启作用域后生效"
+        "恢复全部 12 种视频影像风格滤镜，重启生效"
     }
     ExclusiveFeature.VTB_THEATRE_MODE -> if (english) {
-        "Unlock Theatre Mode (3D LUT & cinema sound; hardware-dependent), restart scope"
+        "Unlock Theatre Mode (requires hardware support); restart required"
     } else {
-        "解锁影院模式（3D LUT 与影院音效），需硬件支持，重启作用域后生效"
+        "解锁影院模式画质与音效增强（需硬件支持），重启生效"
     }
     ExclusiveFeature.VTB_DUAL_CORE_VISUAL -> if (english) {
-        "Unlock Dual-Core Visual via independent display chip (restart scope to apply)"
+        "Unlock Dual-Core Visual entry; restart required"
     } else {
-        "解锁独显芯片双芯视效入口，重启作用域后生效"
+        "解锁独显芯片双芯视效入口，重启生效"
     }
     ExclusiveFeature.VTB_FRC -> if (english) {
-        "Unlock MEMC motion compensation (requires VPP/driver support), restart scope"
+        "Unlock MEMC motion compensation (requires driver/VPP support); restart required"
     } else {
-        "解锁视频动态画面补偿插帧，需底层算法支持，重启作用域后生效"
+        "解锁视频动态画面补偿插帧（需底层算法支持），重启生效"
     }
     ExclusiveFeature.VTB_SUPER_RES -> if (english) {
-        "Unlock AI video super-resolution (requires media algorithm), restart scope"
+        "Unlock AI video super-resolution (requires media algorithm); restart required"
     } else {
-        "解锁极清播放（AI 视频超分），需底层算法支持，重启作用域后生效"
+        "解锁视频 AI 超分极清播放（需底层算法支持），重启生效"
     }
     ExclusiveFeature.VTB_VPP_AIE -> if (english) {
-        "Unlock video contour enhancement (requires vendor VPP library), restart scope"
+        "Unlock video contour enhancement (requires vendor VPP library); restart required"
     } else {
-        "解锁影像轮廓增强开关，需底层画质库支持，重启作用域后生效"
+        "解锁视频影像轮廓增强开关（需底层画质库支持），重启生效"
     }
     ExclusiveFeature.VTB_DOLBY_VISION -> if (english) {
-        "Unlock Dolby Vision toggle (requires display pipeline support), restart scope"
+        "Unlock Dolby Vision toggle (requires display pipeline support); restart required"
     } else {
-        "解锁视频工具箱杜比视界开关，需显示管线支持，重启作用域后生效"
+        "解锁视频工具箱杜比视界开关（需显示管线支持），重启生效"
     }
     ExclusiveFeature.VTB_AUDIO_DOLBY -> if (english) {
-        "Unlock Dolby Atmos, dialog enhancer, and stereo expansion (restart scope)"
+        "Unlock Dolby Atmos and dialog enhancer; restart required"
     } else {
-        "解锁杜比全景声、对白增强与立体声扩展，重启作用域后生效"
+        "解锁杜比全景声与对白增强，重启生效"
     }
     ExclusiveFeature.VTB_AUDIO_IMMERSIVE -> if (english) {
-        "Unlock Xiaomi Immersive Sound / spatializer switch (restart scope)"
+        "Unlock Video Toolbox Immersive Sound toggle; restart required"
     } else {
-        "解锁视频工具箱沉浸声开关，重启作用域后生效"
+        "解锁视频工具箱沉浸声开关，重启生效"
     }
     ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING -> if (english) {
-        "Unlock spatial audio head-tracking switch (requires compatible earphones)"
+        "Unlock spatial audio head-tracking (requires compatible earphones); restart required"
     } else {
-        "解锁空间音频头部追踪开关（实际体验需兼容耳机），重启作用域后生效"
+        "解锁空间音频头部追踪开关（需兼容耳机），重启生效"
     }
     ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING_WHITELIST -> if (english) {
-        "Bypass head-tracking earbud model whitelist (requires HID head-tracking); restart scope"
+        "Bypass head-tracking earbud whitelist (requires HID head-tracking); restart required"
     } else {
-        "解除头部追踪的耳机型号白名单限制（需耳机支持头追协议），重启作用域后生效"
+        "解除头部追踪耳机型号白名单（需耳机支持头追协议），重启生效"
     }
     ExclusiveFeature.VTB_AUDIO_SURROUND_VOCAL -> if (english) {
-        "Unlock 3D surround, stereo surround, and vocal enhancement (restart scope)"
+        "Unlock surround sound and vocal enhancement; restart required"
     } else {
-        "解锁虚拟环绕声、立体声环绕与人声增强，重启作用域后生效"
+        "解锁虚拟环绕声与人声增强，重启生效"
     }
+    ExclusiveFeature.OTHER_FREEFORM_BLACKLIST -> if (english) {
+        "Bypass system & sidebar freeform app blacklist; enable System Framework & reboot"
+    } else {
+        "解除系统与侧边栏小窗应用黑名单，需勾选系统框架并重启手机生效"
+    }
+}
+
+private fun requiredRestartPackagesForFeature(
+    feature: ExclusiveFeature,
+    controller: AppController
+): List<String> = when (feature) {
+    ExclusiveFeature.GAME_MACRO_BLACKLIST,
+    ExclusiveFeature.GAME_AUDIO_WHITELIST -> emptyList()
+
+    ExclusiveFeature.OTHER_FREEFORM_BLACKLIST ->
+        if (controller.systemLoaded) listOf(ThemeEntry.TARGET_PACKAGE) else emptyList()
+
+    ExclusiveFeature.GAME_GPU_TUNER,
+    ExclusiveFeature.GAME_UPQ,
+    ExclusiveFeature.GAME_VRS,
+    ExclusiveFeature.GAME_GPU_FRC -> buildList {
+        add(ThemeEntry.TARGET_PACKAGE)
+        if (!controller.joyoseLoaded) add(ThemeEntry.JOYOSE_PACKAGE)
+    }
+
+    ExclusiveFeature.GAME_NO_CLOUD_FPS_LIMIT ->
+        if (controller.joyoseLoaded) emptyList() else listOf(ThemeEntry.JOYOSE_PACKAGE)
+
+    ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM -> buildList {
+        add(ThemeEntry.TARGET_PACKAGE)
+        if (!controller.phoneLoaded) add(ThemeEntry.PHONE_PACKAGE)
+    }
+
+    ExclusiveFeature.GAME_ADD_SYSTEM_APPS ->
+        if (controller.securityAddInstalled && !controller.securityAddLoaded) {
+            listOf(ThemeEntry.SECURITY_ADD_PACKAGE)
+        } else {
+            emptyList()
+        }
+
+    ExclusiveFeature.GAME_GUNSIGHT,
+    ExclusiveFeature.GAME_GYRO_BOOST,
+    ExclusiveFeature.GAME_HDR,
+    ExclusiveFeature.GAME_WILD_BOOST,
+    ExclusiveFeature.GAME_HANGUP,
+    ExclusiveFeature.GAME_WIFI_LOW_LATENCY,
+    ExclusiveFeature.VTB_HANGUP,
+    ExclusiveFeature.VTB_DISPLAY_STYLE,
+    ExclusiveFeature.VTB_FULL_DISPLAY_STYLE,
+    ExclusiveFeature.VTB_THEATRE_MODE,
+    ExclusiveFeature.VTB_DUAL_CORE_VISUAL,
+    ExclusiveFeature.VTB_FRC,
+    ExclusiveFeature.VTB_SUPER_RES,
+    ExclusiveFeature.VTB_VPP_AIE,
+    ExclusiveFeature.VTB_DOLBY_VISION,
+    ExclusiveFeature.VTB_AUDIO_DOLBY,
+    ExclusiveFeature.VTB_AUDIO_IMMERSIVE,
+    ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING,
+    ExclusiveFeature.VTB_AUDIO_HEAD_TRACKING_WHITELIST,
+    ExclusiveFeature.VTB_AUDIO_SURROUND_VOCAL -> listOf(ThemeEntry.TARGET_PACKAGE)
+}
+
+private fun scopePackageDisplayName(pkg: String, english: Boolean): String = when (pkg) {
+    ThemeEntry.TARGET_PACKAGE -> if (english) "Security Center" else "手机管家"
+    ThemeEntry.SECURITY_ADD_PACKAGE -> if (english) "System Service Plugin" else "系统服务组件"
+    ThemeEntry.JOYOSE_PACKAGE -> "Joyose"
+    ThemeEntry.PHONE_PACKAGE -> if (english) "Phone Services" else "电话服务"
+    else -> pkg
 }
 
 @Composable
@@ -2772,8 +2950,33 @@ private fun ExclusiveFeatureSwitchItem(
     english: Boolean
 ) {
     val state = controller.featureState(feature)
+    val coroutineScope = rememberCoroutineScope()
+    val featureTitle = exclusiveFeatureTitle(feature, english)
     var showRebootHintDialog by remember { mutableStateOf(false) }
     var showSecondarySimConfirmDialog by remember { mutableStateOf(false) }
+    var showScopeRestartDialog by remember { mutableStateOf(false) }
+    var pendingRestartPackages by remember { mutableStateOf<List<String>>(emptyList()) }
+    var isRestartingScope by remember { mutableStateOf(false) }
+    var restartErrorText by remember { mutableStateOf<String?>(null) }
+
+    fun proceedEnableFeature() {
+        val restartPkgs = requiredRestartPackagesForFeature(feature, controller)
+        if (restartPkgs.isNotEmpty()) {
+            pendingRestartPackages = restartPkgs
+            restartErrorText = null
+            isRestartingScope = false
+            showScopeRestartDialog = true
+        } else {
+            controller.updateFeatureUnlock(feature, true)
+            if ((feature == ExclusiveFeature.GAME_AUDIO_WHITELIST ||
+                    feature == ExclusiveFeature.OTHER_FREEFORM_BLACKLIST) &&
+                !controller.systemLoaded
+            ) {
+                showRebootHintDialog = true
+            }
+        }
+    }
+
     SwitchPreference(
         checked = when (state) {
             FeatureSupportState.NATIVE_SUPPORTED -> true
@@ -2783,19 +2986,15 @@ private fun ExclusiveFeatureSwitchItem(
             FeatureSupportState.UNLOCKABLE -> controller.isFeatureUnlocked(feature)
         },
         onCheckedChange = { checked ->
-            if (checked && feature == ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM) {
+            if (!checked) {
+                controller.updateFeatureUnlock(feature, false)
+            } else if (feature == ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM) {
                 showSecondarySimConfirmDialog = true
             } else {
-                controller.updateFeatureUnlock(feature, checked)
-                if (checked &&
-                    feature == ExclusiveFeature.GAME_AUDIO_WHITELIST &&
-                    !controller.systemLoaded
-                ) {
-                    showRebootHintDialog = true
-                }
+                proceedEnableFeature()
             }
         },
-        title = exclusiveFeatureTitle(feature, english),
+        title = featureTitle,
         summary = when (state) {
             FeatureSupportState.NATIVE_SUPPORTED ->
                 tr("当前设备原生已支持", "Natively supported on this device")
@@ -2815,67 +3014,97 @@ private fun ExclusiveFeatureSwitchItem(
                 when (feature) {
                     ExclusiveFeature.GAME_AUDIO_WHITELIST -> when {
                         controller.systemLoaded -> tr(
-                            "系统框架已就绪，开启后所有游戏加速应用均可启用，即时生效",
-                            "System Framework ready; applies immediately to all Game Turbo games"
+                            "系统框架已就绪，为所有游戏加速应用启用游戏沉浸声，即时生效",
+                            "System Framework ready; enables Game Immersive Sound for all games immediately"
                         )
                         controller.systemScopeEnabled -> tr(
-                            "解除游戏沉浸声（含 BOSE 调音）白名单限制，请重启手机生效",
-                            "Bypass Game Immersive Sound (incl. BOSE) whitelist; reboot device to apply"
+                            "解除游戏沉浸声白名单限制，重启手机生效",
+                            "Bypass Game Immersive Sound whitelist; reboot device to apply"
                         )
                         else -> exclusiveFeatureSummary(feature, english)
                     }
                     ExclusiveFeature.GAME_UPQ -> when {
                         controller.joyoseLoaded -> tr(
-                            "Joyose 已就绪，解除 UPQ 机型与背夹限制（仅原神、星铁可用），重启手机管家生效",
-                            "Joyose ready; bypasses UPQ device & cooler limits (Genshin & HSR only), restart Security Center"
+                            "Joyose 已就绪，解除 UPQ 机型与背夹限制（仅原神、星铁可用），重启生效",
+                            "Joyose ready; bypasses UPQ device & cooler limits (Genshin & HSR only), restart required"
                         )
                         controller.joyoseScopeEnabled -> tr(
-                            "请点右上角重启手机管家与 Joyose 以启用 UPQ 解锁（仅原神、星铁可用）",
-                            "Tap restart scope for Security Center & Joyose to activate UPQ (Genshin & HSR only)"
+                            "解除 UPQ 机型与背夹限制（仅原神、星铁可用），需重启手机管家与 Joyose",
+                            "Bypass UPQ limits (Genshin & HSR only); restart Security Center & Joyose"
                         )
                         else -> exclusiveFeatureSummary(feature, english)
                     }
                     ExclusiveFeature.GAME_VRS -> when {
                         controller.joyoseLoaded -> tr(
-                            "Joyose 已就绪，扩展 VRS 白名单并开放 GPU 自定义，重启手机管家生效",
-                            "Joyose ready; expands VRS whitelist & GPU custom panel, restart Security Center"
+                            "Joyose 已就绪，开放 GPU 自定义与 VRS 白名单，重启生效",
+                            "Joyose ready; unlocks GPU custom panel & VRS whitelist, restart required"
                         )
                         controller.joyoseScopeEnabled -> tr(
-                            "请点右上角重启手机管家与 Joyose 以启用 VRS 解锁",
-                            "Tap restart scope for Security Center & Joyose to activate VRS"
+                            "开放 GPU 自定义与 VRS 白名单，需重启手机管家与 Joyose",
+                            "Unlock GPU custom panel & VRS whitelist; restart Security Center & Joyose"
                         )
                         else -> exclusiveFeatureSummary(feature, english)
                     }
                     ExclusiveFeature.GAME_GPU_FRC -> when {
                         controller.joyoseLoaded -> tr(
-                            "Joyose 已就绪，解除高通 GFRC 硬件 AI 插帧限制（适用系统白名单游戏），重启手机管家生效",
-                            "Joyose ready; unlocks Qualcomm GFRC hardware AI FRC (gpp_app_list games), restart Security Center"
+                            "Joyose 已就绪，解锁高通 GFRC 硬件级 AI 插帧（仅系统白名单游戏可用），重启生效",
+                            "Joyose ready; unlocks Qualcomm GFRC AI FRC (whitelisted games only), restart required"
                         )
                         controller.joyoseScopeEnabled -> tr(
-                            "请点右上角重启手机管家与 Joyose 以启用高通 GFRC 硬件 AI 插帧",
-                            "Tap restart scope for Security Center & Joyose to activate Qualcomm GFRC AI FRC"
+                            "解锁高通 GFRC 硬件级 AI 插帧（仅系统白名单游戏可用），需重启手机管家与 Joyose",
+                            "Unlock Qualcomm GFRC AI FRC (whitelisted games only); restart Security Center & Joyose"
                         )
                         else -> exclusiveFeatureSummary(feature, english)
                     }
                     ExclusiveFeature.GAME_NO_CLOUD_FPS_LIMIT -> when {
-                        controller.joyoseLoaded -> tr(
+                        controller.joyoseLoaded && controller.isFeatureUnlocked(feature) -> tr(
                             "Joyose 已就绪，累计已拦截 ${controller.joyoseFpsBlockedCount} 次限帧请求",
                             "Joyose ready; ${controller.joyoseFpsBlockedCount} FPS-limit requests blocked"
                         )
+                        controller.joyoseLoaded -> tr(
+                            "Joyose 已就绪，开启后拦截云控动态降帧，即时生效",
+                            "Joyose ready; enable to block cloud FPS throttling immediately"
+                        )
                         controller.joyoseScopeEnabled -> tr(
-                            "请点右上角重启 Joyose 以启用屏蔽云控降帧",
-                            "Tap restart scope for Joyose to activate cloud FPS limit blocking"
+                            "拦截 Joyose 云控动态降帧，需重启 Joyose 生效",
+                            "Block Joyose cloud FPS throttling; restart Joyose to apply"
                         )
                         else -> exclusiveFeatureSummary(feature, english)
                     }
                     ExclusiveFeature.GAME_DISABLE_SECONDARY_SIM -> when {
                         controller.phoneLoaded -> tr(
-                            "电话服务已就绪，移动网络游戏且关闭智能双卡时生效，重启手机管家生效",
-                            "Phone Services ready; active on mobile data with Smart Dual-SIM off, restart Security Center"
+                            "电话服务已就绪，移动网络游戏且关闭智能双卡时屏蔽副卡，重启生效",
+                            "Phone Services ready; disables secondary SIM on mobile data (Smart Dual-SIM off), restart required"
                         )
                         controller.phoneScopeEnabled -> tr(
-                            "请点右上角重启手机管家与电话服务以启用屏蔽副卡（仅移动网络且关闭智能双卡）",
-                            "Tap restart scope for Security Center & Phone Services to activate (mobile data & Smart Dual-SIM off)"
+                            "移动网络游戏且关闭智能双卡时屏蔽副卡，需重启手机管家与电话服务",
+                            "Disable secondary SIM on mobile data (Smart Dual-SIM off); restart Security Center & Phone Services"
+                        )
+                        else -> exclusiveFeatureSummary(feature, english)
+                    }
+                    ExclusiveFeature.GAME_ADD_SYSTEM_APPS -> when {
+                        !controller.securityAddInstalled -> exclusiveFeatureSummary(feature, english)
+                        controller.securityAddLoaded -> tr(
+                            "系统服务组件已就绪，允许在游戏空间添加系统应用，即时生效",
+                            "System Service Plugin ready; allow adding system apps immediately"
+                        )
+                        controller.securityAddScopeEnabled -> tr(
+                            "允许在游戏空间添加系统应用，需重启系统服务组件",
+                            "Allow adding system apps; restart System Service Plugin to apply"
+                        )
+                        else -> tr(
+                            "允许在游戏空间添加系统应用，需勾选系统服务组件作用域",
+                            "Allow adding system apps; enable System Service Plugin scope"
+                        )
+                    }
+                    ExclusiveFeature.OTHER_FREEFORM_BLACKLIST -> when {
+                        controller.systemLoaded -> tr(
+                            "系统框架已就绪，解除系统与侧边栏小窗应用黑名单，重启生效",
+                            "System Framework ready; bypasses system & sidebar freeform blacklist, restart required"
+                        )
+                        controller.systemScopeEnabled -> tr(
+                            "解除系统与侧边栏小窗应用黑名单，重启手机生效",
+                            "Bypass system & sidebar freeform blacklist; reboot device to apply"
                         )
                         else -> exclusiveFeatureSummary(feature, english)
                     }
@@ -2908,7 +3137,7 @@ private fun ExclusiveFeatureSwitchItem(
             Button(
                 onClick = {
                     showSecondarySimConfirmDialog = false
-                    controller.updateFeatureUnlock(feature, true)
+                    proceedEnableFeature()
                 },
                 modifier = Modifier.weight(1f),
                 colors = ButtonDefaults.buttonColorsPrimary()
@@ -2918,17 +3147,135 @@ private fun ExclusiveFeatureSwitchItem(
         }
     }
     WindowDialog(
+        show = showScopeRestartDialog,
+        title = tr("需要重启作用域生效", "Restart scope to apply"),
+        summary = restartErrorText ?: tr(
+            "开启「$featureTitle」需要重启以下应用才能生效：",
+            "Enabling \"$featureTitle\" requires restarting the following apps to take effect:"
+        ),
+        onDismissRequest = {
+            if (!isRestartingScope) {
+                showScopeRestartDialog = false
+                restartErrorText = null
+            }
+        }
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (restartErrorText == null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MiuixTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    pendingRestartPackages.forEach { pkg ->
+                        Column {
+                            Text(
+                                text = scopePackageDisplayName(pkg, english),
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MiuixTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = pkg,
+                                fontSize = 12.sp,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            showScopeRestartDialog = false
+                            restartErrorText = null
+                        },
+                        enabled = !isRestartingScope,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors()
+                    ) {
+                        Text(tr("取消", "Cancel"))
+                    }
+                    Button(
+                        onClick = {
+                            if (isRestartingScope) return@Button
+                            isRestartingScope = true
+                            val targets = pendingRestartPackages.toList()
+                            coroutineScope.launch {
+                                controller.updateFeatureUnlock(feature, true)
+                                delay(150L)
+                                val hasRoot = runCatching { controller.hasRoot() }.getOrDefault(false)
+                                if (!hasRoot) {
+                                    isRestartingScope = false
+                                    restartErrorText = if (english) {
+                                        "\"$featureTitle\" is enabled, but Root access is unavailable for automatic restart. Please restart the apps above manually."
+                                    } else {
+                                        "「$featureTitle」已开启，但未获取到 Root 权限无法自动重启，请手动重启上述应用或前往 LSPosed 重启作用域。"
+                                    }
+                                    return@launch
+                                }
+                                val ok = runCatching {
+                                    controller.restartScopeWithRoot(targets)
+                                }.getOrDefault(false)
+                                controller.inspectRuntime()
+                                isRestartingScope = false
+                                if (ok) {
+                                    showScopeRestartDialog = false
+                                    restartErrorText = null
+                                } else {
+                                    restartErrorText = if (english) {
+                                        "\"$featureTitle\" is enabled, but automatic restart failed. Please check Root access or restart the apps manually."
+                                    } else {
+                                        "「$featureTitle」已开启，但自动重启失败，请确认 Root 权限正常或手动重启上述应用。"
+                                    }
+                                }
+                            }
+                        },
+                        enabled = !isRestartingScope,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColorsPrimary()
+                    ) {
+                        Text(
+                            if (isRestartingScope) {
+                                tr("重启中…", "Restarting…")
+                            } else {
+                                tr("重启", "Restart")
+                            }
+                        )
+                    }
+                }
+            } else {
+                Button(
+                    onClick = {
+                        showScopeRestartDialog = false
+                        restartErrorText = null
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColorsPrimary()
+                ) {
+                    Text(tr("我知道了", "Got it"))
+                }
+            }
+        }
+    }
+    WindowDialog(
         show = showRebootHintDialog,
         title = tr("需要重启手机生效", "Reboot required"),
         summary = if (controller.systemScopeEnabled) {
             tr(
-                "「解锁游戏沉浸声白名单」作用于系统框架，需要手动重启手机后才会生效。",
-                "\"Unlock game audio whitelist\" hooks System Framework and requires a manual device reboot to take effect."
+                "「$featureTitle」作用于系统框架，需要手动重启手机后才会生效。",
+                "\"$featureTitle\" hooks System Framework and requires a manual device reboot to take effect."
             )
         } else {
             tr(
-                "「解锁游戏沉浸声白名单」作用于系统框架，请先在 LSPosed 中确认已勾选「系统框架」，再手动重启手机生效。",
-                "\"Unlock game audio whitelist\" hooks System Framework. Make sure System Framework is enabled in LSPosed, then reboot your device manually."
+                "「$featureTitle」作用于系统框架，请先在 LSPosed 中确认已勾选「系统框架」，再手动重启手机生效。",
+                "\"$featureTitle\" hooks System Framework. Make sure System Framework is enabled in LSPosed, then reboot your device manually."
             )
         },
         onDismissRequest = { showRebootHintDialog = false }
@@ -3059,6 +3406,17 @@ private fun FeatureUnlockPage(
                             },
                             onClick = onOpenAudioEnhance
                         )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    SmallTitle(
+                        text = tr("其他", "Other"),
+                        insideMargin = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    )
+                    Card(modifier = Modifier.fillMaxWidth(), colors = cardColors) {
+                        ExclusiveFeature.OTHER_FEATURES.forEach { feature ->
+                            ExclusiveFeatureSwitchItem(feature, controller, canEdit, english)
+                        }
                     }
 
                     Spacer(Modifier.height(12.dp))

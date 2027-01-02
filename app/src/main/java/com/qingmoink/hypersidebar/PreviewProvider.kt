@@ -406,7 +406,12 @@ class PreviewProvider : ContentProvider() {
             return true
         }
         val pm = ctx.packageManager
-        for (pkg in arrayOf("com.miui.securitycenter", "com.xiaomi.joyose", "com.android.phone")) {
+        for (pkg in arrayOf(
+            "com.miui.securitycenter",
+            "com.miui.securityadd",
+            "com.xiaomi.joyose",
+            "com.android.phone"
+        )) {
             val uid = runCatching { pm.getPackageUid(pkg, 0) }.getOrNull()
             if (uid != null && caller == uid) return true
         }

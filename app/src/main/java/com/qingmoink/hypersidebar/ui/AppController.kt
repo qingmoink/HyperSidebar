@@ -141,6 +141,8 @@ internal data class RuntimeStatus(
     val joyoseLoaded: Boolean = false,
     val phoneScopeEnabled: Boolean = false,
     val phoneLoaded: Boolean = false,
+    val securityAddScopeEnabled: Boolean = false,
+    val securityAddLoaded: Boolean = false,
     val error: String? = null
 )
 
@@ -191,6 +193,14 @@ internal class AppController(private val context: Context) {
         private set
     var phoneLoaded by mutableStateOf(false)
         private set
+    var securityAddScopeEnabled by mutableStateOf(false)
+        private set
+    var securityAddLoaded by mutableStateOf(false)
+        private set
+    val securityAddInstalled: Boolean = runCatching {
+        context.packageManager.getPackageInfo(SECURITY_ADD_PACKAGE, 0)
+        true
+    }.getOrDefault(false)
     var backgroundEnabled by mutableStateOf(false)
         private set
     var backgroundOpacity by mutableStateOf(ThemePrefs.DEFAULT_BACKGROUND_OPACITY)
@@ -607,6 +617,28 @@ internal class AppController(private val context: Context) {
 
     fun isFeatureUnlocked(feature: ExclusiveFeature): Boolean =
         feature in unlockedFeatures
+
+    fun reconnectIfNeeded() {
+        if (service != null) return
+        registered = false
+        connect()
+    }
+
+    suspend fun refreshStatus(): RuntimeStatus {
+        withContext(Dispatchers.Main) {
+            if (service == null) {
+                reconnectIfNeeded()
+            } else {
+                if (prefs == null) {
+                    prefs = runCatching { service?.getRemotePreferences(ThemePrefs.GROUP) }.getOrNull()
+                }
+                readPreferences()
+            }
+            refreshNativeFeatures()
+            refreshCapturedPreviews()
+        }
+        return inspectRuntime()
+    }
 
     private fun connect() {
         if (registered) return
@@ -1300,6 +1332,7 @@ internal class AppController(private val context: Context) {
     ): Boolean = withContext(Dispatchers.IO) {
         val allowed = setOf(
             ThemeEntry.TARGET_PACKAGE,
+            ThemeEntry.SECURITY_ADD_PACKAGE,
             ThemeEntry.JOYOSE_PACKAGE,
             ThemeEntry.PHONE_PACKAGE
         )
@@ -1318,6 +1351,7 @@ internal class AppController(private val context: Context) {
         )
         val namesZh = targets.joinToString("、") {
             when (it) {
+                ThemeEntry.SECURITY_ADD_PACKAGE -> "系统服务组件"
                 ThemeEntry.JOYOSE_PACKAGE -> "Joyose"
                 ThemeEntry.PHONE_PACKAGE -> "电话服务"
                 else -> "手机管家"
@@ -1325,6 +1359,7 @@ internal class AppController(private val context: Context) {
         }
         val namesEn = targets.joinToString(" & ") {
             when (it) {
+                ThemeEntry.SECURITY_ADD_PACKAGE -> "System Service Plugin"
                 ThemeEntry.JOYOSE_PACKAGE -> "Joyose"
                 ThemeEntry.PHONE_PACKAGE -> "Phone Services"
                 else -> "Security Center"
@@ -2574,6 +2609,7 @@ internal class AppController(private val context: Context) {
                 val sysScope = SYSTEM_SCOPE in scopeList || LEGACY_SYSTEM_SCOPE in scopeList
                 val joyoseScope = JOYOSE_PACKAGE in scopeList
                 val phoneScope = PHONE_PACKAGE in scopeList
+                val secAddScope = SECURITY_ADD_PACKAGE in scopeList
                 val targets = try {
                     if (svc.apiVersion >= XposedService.API_102) svc.runningTargets else emptyList()
                 } catch (_: Throwable) {
@@ -2597,6 +2633,15 @@ internal class AppController(private val context: Context) {
                     it.processName.startsWith(PHONE_PACKAGE) &&
                         it.state == HookedTarget.State.UP_TO_DATE
                 }
+                val secAddTargets = targets.filter {
+                    it.processName.startsWith(SECURITY_ADD_PACKAGE)
+                }
+                // com.miui.securityadd is an on-demand process (not persistent in background):
+                // once enabled in LSPosed scope, it is ready unless a stale/outdated process
+                // is currently still running in memory.
+                val secAddLoaded = secAddScope && secAddTargets.none {
+                    it.state != HookedTarget.State.UP_TO_DATE
+                }
                 val fpsBlocked = PreviewProvider.readJoyoseFpsBlockCount(context)
                 withContext(Dispatchers.Main) {
                     systemScopeEnabled = sysScope
@@ -2606,6 +2651,8 @@ internal class AppController(private val context: Context) {
                     joyoseFpsBlockedCount = fpsBlocked
                     phoneScopeEnabled = phoneScope
                     phoneLoaded = phLoaded
+                    securityAddScopeEnabled = secAddScope
+                    securityAddLoaded = secAddLoaded
                 }
                 RuntimeStatus(
                     serviceConnected = true,
@@ -2619,7 +2666,9 @@ internal class AppController(private val context: Context) {
                     joyoseScopeEnabled = joyoseScope,
                     joyoseLoaded = joyLoaded,
                     phoneScopeEnabled = phoneScope,
-                    phoneLoaded = phLoaded
+                    phoneLoaded = phLoaded,
+                    securityAddScopeEnabled = secAddScope,
+                    securityAddLoaded = secAddLoaded
                 )
             } catch (t: Throwable) {
                 RuntimeStatus(
@@ -2636,9 +2685,20 @@ internal class AppController(private val context: Context) {
 
     companion object {
         private const val TARGET_PACKAGE = "com.miui.securitycenter"
+        private const val SECURITY_ADD_PACKAGE = "com.miui.securityadd"
         private const val JOYOSE_PACKAGE = "com.xiaomi.joyose"
         private const val PHONE_PACKAGE = "com.android.phone"
         private const val SYSTEM_SCOPE = "system"
         private const val LEGACY_SYSTEM_SCOPE = "android"
+
+        @Volatile
+        private var sharedInstance: AppController? = null
+
+        fun getInstance(context: Context): AppController =
+            sharedInstance ?: synchronized(this) {
+                sharedInstance ?: AppController(context.applicationContext).also {
+                    sharedInstance = it
+                }
+            }
     }
 }

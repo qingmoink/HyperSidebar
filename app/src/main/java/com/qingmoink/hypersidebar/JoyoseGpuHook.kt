@@ -87,6 +87,7 @@ internal object JoyoseGpuHook {
     fun install(
         xposed: XposedInterface,
         classLoader: ClassLoader,
+        isGpuTunerEnabled: () -> Boolean,
         isUpqEnabled: () -> Boolean,
         isVrsEnabled: () -> Boolean,
         isGpuFrcEnabled: () -> Boolean
@@ -110,7 +111,15 @@ internal object JoyoseGpuHook {
                     }
                     val binder = chain.proceed()
                     if (binder != null) {
-                        hookStubClass(xposed, binder.javaClass, svc, isUpqEnabled, isVrsEnabled, isGpuFrcEnabled)
+                        hookStubClass(
+                            xposed,
+                            binder.javaClass,
+                            svc,
+                            isGpuTunerEnabled,
+                            isUpqEnabled,
+                            isVrsEnabled,
+                            isGpuFrcEnabled
+                        )
                     }
                     binder
                 })
@@ -125,7 +134,15 @@ internal object JoyoseGpuHook {
             Class.forName(GPU_TUNER_STUB_CLASS, false, classLoader)
         }.getOrNull()
         if (eagerStub != null) {
-            val hooked = hookStubClass(xposed, eagerStub, null, isUpqEnabled, isVrsEnabled, isGpuFrcEnabled)
+            val hooked = hookStubClass(
+                xposed,
+                eagerStub,
+                null,
+                isGpuTunerEnabled,
+                isUpqEnabled,
+                isVrsEnabled,
+                isGpuFrcEnabled
+            )
             summary.add("stub\$1=$hooked")
         }
 
@@ -181,7 +198,7 @@ internal object JoyoseGpuHook {
             }
         }
 
-        // 3. Hook Settings.Global.getString for MI_COOLER_BT_STATUS (used exclusively by YSREUIController)
+        // 3. Hook Settings.Global.getString / getStringForUser for MI_COOLER_BT_STATUS and GPUTUNER_SWITCH
         runCatching {
             val getGlobal = Settings.Global::class.java.getMethod(
                 "getString",
@@ -190,20 +207,42 @@ internal object JoyoseGpuHook {
             )
             xposed.hook(getGlobal)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .setId("hgt-perftheme/joyose-upq-cooler")
+                .setId("hgt-perftheme/joyose-global-settings")
                 .intercept(XposedInterface.Hooker { chain ->
-                    if (chain.args.getOrNull(1) == SETTING_COOLER_BT_STATUS && isUpqEnabled()) {
-                        return@Hooker "1"
+                    when (chain.args.getOrNull(1)) {
+                        SETTING_COOLER_BT_STATUS -> if (isUpqEnabled()) return@Hooker "1"
+                        ThemePrefs.SETTING_GPU_TUNER_SWITCH ->
+                            if (isGpuTunerEnabled() || isVrsEnabled()) return@Hooker "true"
                     }
                     chain.proceed()
                 })
-            summary.add("cooler=ok")
+            runCatching {
+                val getGlobalForUser = Settings.Global::class.java.getDeclaredMethod(
+                    "getStringForUser",
+                    ContentResolver::class.java,
+                    String::class.java,
+                    Int::class.javaPrimitiveType
+                )
+                getGlobalForUser.isAccessible = true
+                xposed.hook(getGlobalForUser)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .setId("hgt-perftheme/joyose-global-settings-user")
+                    .intercept(XposedInterface.Hooker { chain ->
+                        when (chain.args.getOrNull(1)) {
+                            SETTING_COOLER_BT_STATUS -> if (isUpqEnabled()) return@Hooker "1"
+                            ThemePrefs.SETTING_GPU_TUNER_SWITCH ->
+                                if (isGpuTunerEnabled() || isVrsEnabled()) return@Hooker "true"
+                        }
+                        chain.proceed()
+                    })
+            }
+            summary.add("globalSettings=ok")
         }.onFailure { Log.w(TAG, "Failed to hook Settings.Global in Joyose", it) }
 
         ModuleLogger.xposed(
             LogEntryLevel.INFO,
             "JoyoseGpu",
-            "Joyose GPU Tuner hooks installed (${summary.joinToString(", ")}, upq=${isUpqEnabled()}, vrs=${isVrsEnabled()}, gfrc=${isGpuFrcEnabled()})"
+            "Joyose GPU Tuner hooks installed (${summary.joinToString(", ")}, gpuTuner=${isGpuTunerEnabled()}, upq=${isUpqEnabled()}, vrs=${isVrsEnabled()}, gfrc=${isGpuFrcEnabled()})"
         )
     }
 
@@ -221,6 +260,7 @@ internal object JoyoseGpuHook {
         xposed: XposedInterface,
         stubClass: Class<*>,
         serviceCtx: Context?,
+        isGpuTunerEnabled: () -> Boolean,
         isUpqEnabled: () -> Boolean,
         isVrsEnabled: () -> Boolean,
         isGpuFrcEnabled: () -> Boolean
@@ -242,7 +282,7 @@ internal object JoyoseGpuHook {
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .setId("hgt-perftheme/joyose-gputuner-support-${stubClass.simpleName}")
                 .intercept(XposedInterface.Hooker { chain ->
-                    if (isUpqEnabled() || isVrsEnabled()) {
+                    if (isGpuTunerEnabled() || isUpqEnabled() || isVrsEnabled()) {
                         return@Hooker true
                     }
                     chain.proceed()

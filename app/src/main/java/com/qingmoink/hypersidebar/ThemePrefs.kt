@@ -216,7 +216,8 @@ internal data class VideoCropRect(
 internal enum class FeatureCategory {
     GAME_TOOLBOX,
     VIDEO_TOOLBOX,
-    VIDEO_AUDIO_ENHANCE
+    VIDEO_AUDIO_ENHANCE,
+    OTHER
 }
 
 internal enum class FeatureSupportState(val code: Int) {
@@ -240,6 +241,7 @@ internal enum class ExclusiveFeature(
     GAME_GUNSIGHT(ThemePrefs.KEY_UNLOCK_GUNSIGHT, FeatureCategory.GAME_TOOLBOX),
     GAME_MACRO_BLACKLIST(ThemePrefs.KEY_UNLOCK_MACRO_BLACKLIST, FeatureCategory.GAME_TOOLBOX),
     GAME_AUDIO_WHITELIST(ThemePrefs.KEY_UNLOCK_GAME_AUDIO_WHITELIST, FeatureCategory.GAME_TOOLBOX),
+    GAME_GPU_TUNER(ThemePrefs.KEY_UNLOCK_GAME_GPU_TUNER, FeatureCategory.GAME_TOOLBOX),
     GAME_UPQ(ThemePrefs.KEY_UNLOCK_GAME_UPQ, FeatureCategory.GAME_TOOLBOX),
     GAME_VRS(ThemePrefs.KEY_UNLOCK_GAME_VRS, FeatureCategory.GAME_TOOLBOX),
     GAME_GPU_FRC(ThemePrefs.KEY_UNLOCK_GAME_GPU_FRC, FeatureCategory.GAME_TOOLBOX),
@@ -250,6 +252,7 @@ internal enum class ExclusiveFeature(
     GAME_HANGUP(ThemePrefs.KEY_UNLOCK_GAME_HANGUP, FeatureCategory.GAME_TOOLBOX),
     GAME_WIFI_LOW_LATENCY(ThemePrefs.KEY_UNLOCK_GAME_WIFI_LOW_LATENCY, FeatureCategory.GAME_TOOLBOX),
     GAME_DISABLE_SECONDARY_SIM(ThemePrefs.KEY_UNLOCK_GAME_DISABLE_SECONDARY_SIM, FeatureCategory.GAME_TOOLBOX),
+    GAME_ADD_SYSTEM_APPS(ThemePrefs.KEY_UNLOCK_GAME_ADD_SYSTEM_APPS, FeatureCategory.GAME_TOOLBOX),
 
     // Video Toolbox (视频工具箱)
     VTB_HANGUP(ThemePrefs.KEY_UNLOCK_VTB_HANGUP, FeatureCategory.VIDEO_TOOLBOX),
@@ -270,7 +273,10 @@ internal enum class ExclusiveFeature(
         ThemePrefs.KEY_UNLOCK_VTB_AUDIO_HEAD_TRACKING_WHITELIST,
         FeatureCategory.VIDEO_AUDIO_ENHANCE
     ),
-    VTB_AUDIO_SURROUND_VOCAL(ThemePrefs.KEY_UNLOCK_VTB_AUDIO_SURROUND_VOCAL, FeatureCategory.VIDEO_AUDIO_ENHANCE);
+    VTB_AUDIO_SURROUND_VOCAL(ThemePrefs.KEY_UNLOCK_VTB_AUDIO_SURROUND_VOCAL, FeatureCategory.VIDEO_AUDIO_ENHANCE),
+
+    // Other (其他)
+    OTHER_FREEFORM_BLACKLIST(ThemePrefs.KEY_UNLOCK_OTHER_FREEFORM_BLACKLIST, FeatureCategory.OTHER);
 
     companion object {
         val GAME_FEATURES: List<ExclusiveFeature> =
@@ -279,6 +285,8 @@ internal enum class ExclusiveFeature(
             entries.filter { it.category == FeatureCategory.VIDEO_TOOLBOX }
         val AUDIO_FEATURES: List<ExclusiveFeature> =
             entries.filter { it.category == FeatureCategory.VIDEO_AUDIO_ENHANCE }
+        val OTHER_FEATURES: List<ExclusiveFeature> =
+            entries.filter { it.category == FeatureCategory.OTHER }
         val ALL_KEYS: Set<String> = entries.mapTo(HashSet()) { it.prefKey }
     }
 }
@@ -375,6 +383,7 @@ internal object ThemePrefs {
     const val KEY_UNLOCK_GUNSIGHT = "unlock_game_gunsight"
     const val KEY_UNLOCK_MACRO_BLACKLIST = "unlock_game_macro_blacklist"
     const val KEY_UNLOCK_GAME_AUDIO_WHITELIST = "unlock_game_audio_whitelist"
+    const val KEY_UNLOCK_GAME_GPU_TUNER = "unlock_game_gpu_tuner"
     const val KEY_UNLOCK_GAME_UPQ = "unlock_game_upq"
     const val KEY_UNLOCK_GAME_VRS = "unlock_game_vrs"
     const val KEY_UNLOCK_GAME_GPU_FRC = "unlock_game_gpu_frc"
@@ -385,6 +394,7 @@ internal object ThemePrefs {
     const val KEY_UNLOCK_GAME_HANGUP = "unlock_game_hangup"
     const val KEY_UNLOCK_GAME_WIFI_LOW_LATENCY = "unlock_game_wifi_low_latency"
     const val KEY_UNLOCK_GAME_DISABLE_SECONDARY_SIM = "unlock_game_disable_secondary_sim"
+    const val KEY_UNLOCK_GAME_ADD_SYSTEM_APPS = "unlock_game_add_system_apps"
 
     // Video Toolbox exclusive feature unlock keys
     const val KEY_UNLOCK_VTB_HANGUP = "unlock_vtb_hangup"
@@ -402,11 +412,15 @@ internal object ThemePrefs {
     const val KEY_UNLOCK_VTB_AUDIO_HEAD_TRACKING_WHITELIST = "unlock_vtb_audio_head_tracking_whitelist"
     const val KEY_UNLOCK_VTB_AUDIO_SURROUND_VOCAL = "unlock_vtb_audio_surround_vocal"
 
+    // Other exclusive feature unlock keys
+    const val KEY_UNLOCK_OTHER_FREEFORM_BLACKLIST = "unlock_other_freeform_blacklist"
+
     // Xiaomi FeatureParser keys
     const val FEATURE_GAME_GUNSIGHT = "support_game_gunsight"
     const val FEATURE_GAME_MACRO = "support_mi_game_macro"
     const val PKG_XIAOMI_MACRO = "com.xiaomi.macro"
     const val PKG_XIAOMI_JOYOSE = "com.xiaomi.joyose"
+    const val SETTING_GPU_TUNER_SWITCH = "GPUTUNER_SWITCH"
     const val FEATURE_GAME_DISPLAY_MODE = "support_displayfeature_gamemode"
     const val FEATURE_GAME_DISPLAY_HDR = "support_displayfeature_gamemode_HDR"
     const val FEATURE_GAME_WILD_BOOST = "support_wild_boost"
@@ -590,6 +604,14 @@ internal object DeviceFeatureProbe {
                     FeatureSupportState.UNLOCKABLE
                 }
             }
+            ExclusiveFeature.GAME_GPU_TUNER -> {
+                when {
+                    isGpuTunerNativelyEnabled(context) -> FeatureSupportState.NATIVE_SUPPORTED
+                    !isPackageInstalled(context, ThemePrefs.PKG_XIAOMI_JOYOSE) ->
+                        FeatureSupportState.HARDWARE_UNSUPPORTED
+                    else -> FeatureSupportState.UNLOCKABLE
+                }
+            }
             ExclusiveFeature.GAME_UPQ -> {
                 if (!isPackageInstalled(context, ThemePrefs.PKG_XIAOMI_JOYOSE)) {
                     FeatureSupportState.HARDWARE_UNSUPPORTED
@@ -702,6 +724,7 @@ internal object DeviceFeatureProbe {
                     else -> FeatureSupportState.UNLOCKABLE
                 }
             }
+            ExclusiveFeature.GAME_ADD_SYSTEM_APPS -> FeatureSupportState.UNLOCKABLE
             ExclusiveFeature.VTB_HANGUP -> {
                 val vtbSupported = featureBoolOrNull(ThemePrefs.FEATURE_VIDEO_TOOL_BOX) ?: true
                 val nativeSupported = vtbSupported &&
@@ -867,6 +890,7 @@ internal object DeviceFeatureProbe {
                     else -> FeatureSupportState.UNLOCKABLE
                 }
             }
+            ExclusiveFeature.OTHER_FREEFORM_BLACKLIST -> FeatureSupportState.UNLOCKABLE
         }
     }
 
